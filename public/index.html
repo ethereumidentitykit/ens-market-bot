@@ -16,8 +16,6 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/noUiSlider/15.7.1/nouislider.min.css">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/noUiSlider/15.7.1/nouislider.min.js"></script>
-    <!-- Ethers.js for SIWE wallet connection -->
-    <script src="https://cdn.jsdelivr.net/npm/ethers@5.7.2/dist/ethers.umd.min.js"></script>
     <script src="https://unpkg.com/alpinejs@3.x.x/dist/cdn.min.js" defer></script>
     <style>
         [x-cloak] { display: none !important; }
@@ -65,7 +63,7 @@
     </style>
 </head>
 <body class="bg-gray-50 min-h-screen">
-    <div x-data="dashboard()" x-init="init()" class="min-h-screen">
+    <div x-data="dashboard()" class="min-h-screen">
         
         <!-- SIWE Authentication Screen -->
         <div x-show="!isAuthenticated" x-cloak class="min-h-screen bg-gray-900 flex items-center justify-center">
@@ -76,14 +74,20 @@
                     <p class="text-gray-600 mb-6">Admin Dashboard</p>
                     
                     <!-- Wallet Connection -->
-                    <div x-show="!walletConnected" class="mb-6">
-                        <button @click="connectWallet()" 
-                                :disabled="connecting"
+                    <div x-show="!checking && !walletConnected" class="mb-6">
+                        <template x-for="wallet in walletOptions" :key="wallet.id">
+                            <button type="button" @click="connectWallet(wallet.id)" :disabled="connecting"
+                                    class="mb-2 w-full bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 disabled:cursor-not-allowed text-white font-medium py-3 px-6 rounded-lg">
+                                <span x-text="'Connect ' + wallet.name"></span>
+                            </button>
+                        </template>
+                        <button type="button" x-show="!walletOptions.length" @click="connectWallet()"
+                                :disabled="checking || connecting"
                                 class="w-full bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 disabled:cursor-not-allowed text-white font-medium py-3 px-6 rounded-lg transition-colors flex items-center justify-center">
                             <i class="fas fa-wallet mr-2"></i>
                             <span x-text="connecting ? 'Connecting...' : 'Connect Wallet'"></span>
                         </button>
-                        <p class="text-sm text-gray-500 mt-2">Connect with MetaMask or compatible wallet</p>
+                        <p class="text-sm text-gray-500 mt-2" x-show="connecting">Approve the connection in your wallet.</p>
                     </div>
 
                     <!-- SIWE Sign In -->
@@ -92,7 +96,7 @@
                             <p class="text-sm text-gray-600 mb-1">Connected Wallet:</p>
                             <p class="font-mono text-sm text-gray-900" x-text="connectedAddress"></p>
                         </div>
-                        <button @click="signIn()" 
+                        <button type="button" @click="signIn()"
                                 :disabled="signing"
                                 class="w-full bg-green-600 hover:bg-green-700 disabled:bg-green-400 disabled:cursor-not-allowed text-white font-medium py-3 px-6 rounded-lg transition-colors flex items-center justify-center">
                             <i class="fas fa-signature mr-2"></i>
@@ -143,7 +147,7 @@
                         </button>
 
                         <button 
-                            @click="currentView = 'database'"
+                            @click="openDatabase()"
                             :class="currentView === 'database' ? 'border-green-500 text-green-400' : 'border-transparent text-gray-400 hover:text-gray-300'"
                             class="py-4 px-1 border-b-2 font-medium text-sm transition-colors duration-200"
                         >
@@ -1822,11 +1826,11 @@
                                 <span class="text-sm font-bold text-white" x-text="stats.database?.totalSales || 0"></span>
                             </div>
                             <button 
-                                @click="refreshData(); databaseView.loadPage(1)" 
-                                :disabled="loading || databaseView.loading"
+                                @click="refreshData(); activeDatabaseView.loadPage(activeDatabaseView.currentPage)"
+                                :disabled="loading || activeDatabaseView.loading"
                                 class="inline-flex items-center px-3 py-2 border border-gray-600 shadow-sm text-sm leading-4 font-medium rounded-md text-gray-300 bg-gray-700 hover:bg-gray-600 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-green-500 disabled:opacity-50"
                             >
-                                <i class="fas fa-sync-alt mr-2" :class="{'loading': loading || databaseView.loading}"></i>
+                                <i class="fas fa-sync-alt mr-2" :class="{'loading': loading || activeDatabaseView.loading}"></i>
                                 Refresh
                             </button>
                         </div>
@@ -1842,7 +1846,7 @@
                     <div class="border-b border-gray-700">
                         <nav class="-mb-px flex space-x-6 overflow-x-auto whitespace-nowrap pb-2">
                             <button
-                                @click="databaseSubView = 'sales'"
+                                @click="openDatabase('sales')"
                                 :class="databaseSubView === 'sales' ? 'border-green-500 text-green-400' : 'border-transparent text-gray-400 hover:text-gray-300 hover:border-gray-600'"
                                 class="py-2 px-1 border-b-2 font-medium text-sm transition-colors duration-200 flex items-center"
                             >
@@ -1850,7 +1854,7 @@
                                 Sales Database
                             </button>
                             <button
-                                @click="databaseSubView = 'registrations'; registrationsView.loadPage(1)"
+                                @click="openDatabase('registrations')"
                                 :class="databaseSubView === 'registrations' ? 'border-green-500 text-green-400' : 'border-transparent text-gray-400 hover:text-gray-300 hover:border-gray-600'"
                                 class="py-2 px-1 border-b-2 font-medium text-sm transition-colors duration-200 flex items-center"
                             >
@@ -1858,7 +1862,7 @@
                                 ENS Registrations
                             </button>
                             <button
-                                @click="databaseSubView = 'bids'; bidsView.loadPage(1)"
+                                @click="openDatabase('bids')"
                                 :class="databaseSubView === 'bids' ? 'border-green-500 text-green-400' : 'border-transparent text-gray-400 hover:text-gray-300 hover:border-gray-600'"
                                 class="py-2 px-1 border-b-2 font-medium text-sm transition-colors duration-200 flex items-center"
                             >
@@ -1866,7 +1870,7 @@
                                 ENS Bids
                             </button>
                             <button
-                                @click="databaseSubView = 'renewals'; renewalsView.loadPage(1)"
+                                @click="openDatabase('renewals')"
                                 :class="databaseSubView === 'renewals' ? 'border-teal-500 text-teal-400' : 'border-transparent text-gray-400 hover:text-gray-300 hover:border-gray-600'"
                                 class="py-2 px-1 border-b-2 font-medium text-sm transition-colors duration-200 flex items-center"
                             >

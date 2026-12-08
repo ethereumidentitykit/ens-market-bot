@@ -31,7 +31,7 @@ An automated Twitter bot that monitors and tweets about Ethereum Name Service (E
 
 ### Data Flow
 
-1. **Webhook Reception**: QuickNode sends real-time ENS transaction events
+1. **Webhook Reception**: Grails webhooks or QuickNode Streams send ENS sales, registrations, and renewals
 2. **Event Processing**: Services enrich data with portfolio, history, and metadata
 3. **AI Analysis**: OpenAI generates market insights from enriched context
 4. **Tweet Generation**: Formatted tweets with images are created
@@ -43,7 +43,7 @@ An automated Twitter bot that monitors and tweets about Ethereum Name Service (E
 - PostgreSQL database
 - Twitter API credentials (Premium+ for 1200 char replies)
 - OpenAI API key (GPT-5-mini)
-- QuickNode account with streaminging API
+- A Grails webhook worker or QuickNode Streams for incoming blockchain events
 - Alchemy API key
 - Ethereum RPC provider
 
@@ -85,14 +85,15 @@ TWITTER_ACCESS_TOKEN=your_twitter_access_token
 TWITTER_ACCESS_TOKEN_SECRET=your_twitter_access_token_secret
 TWITTER_CALLBACK_URL=https://your-domain.com/auth/twitter/callback
 
-# OpenAI (Required)
+# AI features (optional for webhook ingestion)
 OPENAI_API_KEY=your_openai_api_key
+OPENROUTER_API_KEY=your_openrouter_api_key
 
 
-# QuickNode Webhooks (Required)
-QUICKNODE_SECRET_SALES=your_quicknode_sales_secret
-QUICKNODE_SECRET_REGISTRATIONS=your_quicknode_registration_secret
-QUICKNODE_SECRET_RENEWALS=your_quicknode_renewals_secret
+# Shared webhook signing keys for the bot and sender
+GRAILS_WEBHOOK_SECRET_SALES=your_sales_signing_key
+GRAILS_WEBHOOK_SECRET_REGISTRATIONS=your_registration_signing_key
+GRAILS_WEBHOOK_SECRET_RENEWALS=your_renewal_signing_key
 
 # Alchemy (Required - for portfolio data and price lookups)
 ALCHEMY_API_KEY=your_alchemy_api_key
@@ -143,6 +144,26 @@ npm run build && npm start
 # Development with auto-reload
 npm run dev
 ```
+
+### Running with the local Grails webhook worker
+
+The bot serves HTTP on port 3000 by default. From the bot checkout, run `npm run db:local` to start its private development database (requires PostgreSQL server tools). On first setup, copy the printed `POSTGRES_URL` into the bot's `.env`. Run `npm run dev` and check [the bot health endpoint](http://localhost:3000/health).
+
+With the `grails-webhooks` checkout alongside the bot, stop any previous local worker and run the following in a second terminal **from the bot checkout** (Node 22.18+ on macOS or Linux).
+
+```bash
+npm run webhooks:local
+```
+
+The local launcher scans Ethereum mainnet using the worker's `RPC_URL`, stores the queue and cursor in the bot's local PostgreSQL under `grails_webhooks`, and delivers to `http://localhost:<bot PORT>`. It supplies the three signing keys from the bot's environment. Set `GRAILS_WEBHOOK_SECRET_SALES`, `GRAILS_WEBHOOK_SECRET_REGISTRATIONS`, and `GRAILS_WEBHOOK_SECRET_RENEWALS` to your own random keys. Existing `QUICKNODE_SECRET_*` values are accepted for compatibility.
+
+Run `npm run webhooks:local -- --status` from another terminal to see the next block to scan and job counts by kind and state. A fresh local cursor uses the worker's `START_BLOCK` if set, otherwise it starts at the confirmed head. Restarts resume the cursor. `LIVE_FROM_BLOCK` controls the first block eligible for delivery. Older matches stay captured.
+
+The Database tab shows saved bot records from `public.processed_sales`, `public.ens_registrations`, and `public.ens_renewals` in the database selected by `POSTGRES_URL` (or `DATABASE_URL`). A worker job records a delivery attempt in `grails_webhooks.jobs`. If a job reports HTTP 401, check the signing keys and restart the worker after changing them. The development bot reloads its `.env` when run with `npm run dev`.
+
+To consume the backend indexer's queue locally, use `SOURCE_MODE=grails npm run webhooks:local`. This mode uses the worker's configured database and requires the Grails indexer adapter to be installed and running with `GRAILS_MARKET_WEBHOOKS=true`. Use the same `SOURCE_MODE` when checking its status.
+
+Each signed delivery uses the existing sales, registration, or renewal endpoint. Each endpoint requires its corresponding signing key and returns HTTP 503 when it is missing. The worker retries processing failures. The bot acknowledges Grails renewals after the entire transaction has been saved. Auto-posting defaults to off in a fresh bot database. ENSv2 stablecoin registrations and renewals need a working Alchemy ETH/USD quote.
 
 ### Web Dashboard
 

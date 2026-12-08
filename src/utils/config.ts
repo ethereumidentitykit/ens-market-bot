@@ -6,6 +6,10 @@ import { CONTRACT_ADDRESSES } from '../config/contracts';
 // Load environment variables
 dotenv.config();
 
+function webhookSecret(kind: string): string {
+  return process.env[`GRAILS_WEBHOOK_SECRET_${kind}`] || process.env[`QUICKNODE_SECRET_${kind}`] || '';
+}
+
 export const config: Config = {
   alchemy: {
     apiKey: process.env.ALCHEMY_API_KEY || '',
@@ -54,10 +58,9 @@ export const config: Config = {
     domain: process.env.SIWE_DOMAIN || 'localhost',
   },
   quicknode: {
-    salesWebhookSecret: process.env.QUICKNODE_SECRET_SALES || '',
-    registrationsWebhookSecret:
-      process.env.QUICKNODE_SECRET_REGISTRATIONS || '',
-    renewalsWebhookSecret: process.env.QUICKNODE_SECRET_RENEWALS || '',
+    salesWebhookSecret: webhookSecret('SALES'),
+    registrationsWebhookSecret: webhookSecret('REGISTRATIONS'),
+    renewalsWebhookSecret: webhookSecret('RENEWALS'),
   },
   opensea: process.env.OPENSEA_API_KEY
     ? {
@@ -93,34 +96,9 @@ export function validateConfig(): void {
     );
   }
 
-  // Validate QuickNode webhook secrets
-  if (!process.env.QUICKNODE_SECRET_SALES) {
-    console.warn(
-      '⚠️  No QUICKNODE_SECRET_SALES set - sales webhook signature verification will be disabled'
-    );
-  } else {
-    console.log(
-      '🔐 QuickNode sales webhook secret configured for signature verification'
-    );
-  }
-
-  if (!process.env.QUICKNODE_SECRET_REGISTRATIONS) {
-    console.warn(
-      '⚠️  No QUICKNODE_SECRET_REGISTRATIONS set - registrations webhook signature verification will be disabled'
-    );
-  } else {
-    console.log(
-      '🔐 QuickNode registrations webhook secret configured for signature verification'
-    );
-  }
-
-  if (!process.env.QUICKNODE_SECRET_RENEWALS) {
-    console.warn(
-      '⚠️  No QUICKNODE_SECRET_RENEWALS set - renewals webhook signature verification will be disabled'
-    );
-  } else {
-    console.log(
-      '🔐 QuickNode renewals webhook secret configured for signature verification'
-    );
+  for (const kind of ['SALES', 'REGISTRATIONS', 'RENEWALS']) {
+    if (!webhookSecret(kind)) {
+      console.warn(`Missing GRAILS_WEBHOOK_SECRET_${kind}. The ${kind.toLowerCase()} webhook will return 503.`);
+    }
   }
 }

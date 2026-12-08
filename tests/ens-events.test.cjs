@@ -311,6 +311,14 @@ test('unpriced V2 renewal aborts its whole transaction without publishing a part
   assert.equal(h.rows.length, 0);
 });
 
+test('Grails retries a bulk renewal if one row cannot be built', async (t) => {
+  const h = harness(t);
+  const payload = { nameRenewed: [renewal(), renewal({ logIndex: 'invalid' })] };
+  const result = await h.renewals.processRenewals(payload, undefined, { requireCompleteTx: true });
+  assert.equal(result.errors, 1);
+  assert.equal(h.rows.length, 0);
+});
+
 test('unpriced V2 renewal does not block unrelated legacy transactions in the same webhook', async (t) => {
   const h = harness(t, { ethPrice: null });
   const result = await h.renewals.processRenewals({ nameRenewed: [

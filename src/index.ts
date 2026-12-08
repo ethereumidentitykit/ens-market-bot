@@ -1,17 +1,16 @@
 import express from 'express';
 import session from 'express-session';
 import path from 'path';
-import CryptoJS from 'crypto-js';
 import { gunzipSync } from 'zlib';
-import { createHmac, timingSafeEqual } from 'crypto';
-import axios from 'axios';
+import { verifyMarketWebhook } from './middleware/marketWebhook';
 import { generateNonce } from 'siwe';
+import { getAddress, isAddress } from 'ethers';
 import { config, validateConfig } from './utils/config';
 import { logger } from './utils/logger';
 import { MONITORED_CONTRACTS } from './config/contracts';
 import { AlchemyService } from './services/alchemyService';
 import { DatabaseService } from './services/databaseService';
-import { IDatabaseService, ENSRegistration, ProcessedSale, ENSBid, ENSRenewal } from './types';
+import { ENSRegistration, ProcessedSale, ENSBid, ENSRenewal } from './types';
 import { BidsProcessingService } from './services/bidsProcessingService';
 import { GrailsApiService } from './services/grailsApiService';
 import { TokenActivity } from './types/activity';
@@ -29,14 +28,15 @@ import { QuickNodeRegistrationService } from './services/quickNodeRegistrationSe
 import { QuickNodeRenewalService } from './services/quickNodeRenewalService';
 import { OpenSeaService } from './services/openSeaService';
 import { ENSMetadataService } from './services/ensMetadataService';
-import { ENSTokenUtils } from './services/ensTokenUtils';
 import { DatabaseEventService } from './services/databaseEventService';
-import { OpenAIService } from './services/openaiService';
 import pgSession from 'connect-pg-simple';
 import cors from 'cors';
 import helmet from 'helmet';
-import rateLimit from 'express-rate-limit';
-import { createAuthMiddleware, createOptionalAuthMiddleware, createAuthRateLimiter } from './middleware/auth';
+import {
+  createAuthMiddleware,
+  createOptionalAuthMiddleware,
+  createAuthRateLimiter,
+} from './middleware/auth';
 
 // Extend express-session types
 declare module 'express-session' {
@@ -61,19 +61,53 @@ async function startApplication(): Promise<void> {
     const openSeaService = new OpenSeaService();
     const ensMetadataService = new ENSMetadataService();
 
-    const bidsProcessingService = new BidsProcessingService(databaseService, alchemyService);
+    const bidsProcessingService = new BidsProcessingService(
+      databaseService,
+      alchemyService
+    );
     const twitterService = new TwitterService();
-    const newTweetFormatter = new NewTweetFormatter(databaseService, alchemyService, openSeaService, ensMetadataService);
+    const newTweetFormatter = new NewTweetFormatter(
+      databaseService,
+      alchemyService,
+      openSeaService,
+      ensMetadataService
+    );
     const rateLimitService = new RateLimitService(databaseService);
     const ethIdentityService = new ENSWorkerService();
     const worldTimeService = new WorldTimeService();
     const siweService = new SiweService(databaseService);
-    const quickNodeSalesService = new QuickNodeSalesService(databaseService, openSeaService, ensMetadataService, alchemyService);
-    const quickNodeRegistrationService = new QuickNodeRegistrationService(databaseService, ensMetadataService, alchemyService, openSeaService);
-    const quickNodeRenewalService = new QuickNodeRenewalService(databaseService, ensMetadataService, alchemyService, openSeaService);
-    const autoTweetService = new AutoTweetService(newTweetFormatter, twitterService, rateLimitService, databaseService, worldTimeService, alchemyService);
-    const schedulerService = new SchedulerService(bidsProcessingService, autoTweetService, databaseService);
-    
+    const quickNodeSalesService = new QuickNodeSalesService(
+      databaseService,
+      openSeaService,
+      ensMetadataService,
+      alchemyService
+    );
+    const quickNodeRegistrationService = new QuickNodeRegistrationService(
+      databaseService,
+      ensMetadataService,
+      alchemyService,
+      openSeaService
+    );
+    const quickNodeRenewalService = new QuickNodeRenewalService(
+      databaseService,
+      ensMetadataService,
+      alchemyService,
+      openSeaService
+    );
+    const autoTweetService = new AutoTweetService(
+      newTweetFormatter,
+      twitterService,
+      rateLimitService,
+      databaseService,
+      worldTimeService,
+      alchemyService
+    );
+    const schedulerService = new SchedulerService(
+      bidsProcessingService,
+      autoTweetService,
+      databaseService
+    );
+
     // Initialize GrailsApiService — sole bid ingestion source.
     // Defaults to production URL when GRAILS_API_URL is unset.
     // Set GRAILS_API_URL='' (empty string) to explicitly disable bid ingestion.
@@ -82,19 +116,23 @@ async function startApplication(): Promise<void> {
     let grailsApiService: GrailsApiService | null = null;
 
     if (grailsExplicitlyDisabled) {
-      logger.warn('⚠️  Grails API Service DISABLED (GRAILS_API_URL is empty) — NO BID INGESTION will occur');
+      logger.warn(
+        '⚠️  Grails API Service DISABLED (GRAILS_API_URL is empty) — NO BID INGESTION will occur'
+      );
     } else {
       grailsApiService = new GrailsApiService(databaseService);
       schedulerService.setGrailsApiService(grailsApiService);
       const sourceLabel = grailsUrlEnv ? 'env' : 'default';
       logger.info(`🍷 Grails API Service enabled (URL from ${sourceLabel})`);
     }
-    
+
     // Phase 3.4: Initialize AI Reply Service for automated contextual replies
     const { OpenAIService } = await import('./services/openaiService');
-    const { DataProcessingService } = await import('./services/dataProcessingService');
+    const { DataProcessingService } = await import(
+      './services/dataProcessingService'
+    );
     const { AIReplyService } = await import('./services/aiReplyService');
-    
+
     const openaiService = new OpenAIService();
     const dataProcessingService = new DataProcessingService();
     const aiReplyService = new AIReplyService(
@@ -105,36 +143,42 @@ async function startApplication(): Promise<void> {
       alchemyService,
       ethIdentityService
     );
-    
+
     logger.info('AI Reply Service initialized');
-    
+
     // Initialize database event service for real-time processing (with AI Reply Service)
     const databaseEventService = new DatabaseEventService(
       autoTweetService,
       databaseService,
       process.env.POSTGRES_URL || process.env.DATABASE_URL!,
-      aiReplyService  // Phase 3.4: Pass AI Reply Service
+      aiReplyService // Phase 3.4: Pass AI Reply Service
     );
 
     // Phase 8: Initialize Weekly Summary feature (data aggregator + orchestrator).
     // Injected into scheduler BEFORE initializeFromDatabase() so the cron jobs
     // have the service available the moment they're registered.
-    const { WeeklySummaryDataService } = await import('./services/weeklySummaryDataService');
-    const { WeeklySummaryService } = await import('./services/weeklySummaryService');
+    const { WeeklySummaryDataService } = await import(
+      './services/weeklySummaryDataService'
+    );
+    const { WeeklySummaryService } = await import(
+      './services/weeklySummaryService'
+    );
     const weeklySummaryDataService = new WeeklySummaryDataService(
       databaseService,
       alchemyService,
       twitterService,
-      ethIdentityService,
+      ethIdentityService
     );
     const weeklySummaryService = new WeeklySummaryService(
       databaseService,
       weeklySummaryDataService,
       openaiService,
-      twitterService,
+      twitterService
     );
     schedulerService.setWeeklySummaryService(weeklySummaryService);
-    logger.info('📰 Weekly Summary Service initialized + injected into scheduler');
+    logger.info(
+      '📰 Weekly Summary Service initialized + injected into scheduler'
+    );
 
     // Initialize database
     await databaseService.initialize();
@@ -149,8 +193,8 @@ async function startApplication(): Promise<void> {
 
     // Trust proxy - critical for Cloudflare
     // This tells Express to trust X-Forwarded-Proto and other headers
-    app.set('trust proxy', true);  // Trust all proxies (needed for Cloudflare)
-    app.enable('trust proxy');  // Alternative way to ensure it's enabled
+    app.set('trust proxy', true); // Trust all proxies (needed for Cloudflare)
+    app.enable('trust proxy'); // Alternative way to ensure it's enabled
 
     // Make services available to controllers
     app.locals.databaseService = databaseService;
@@ -162,116 +206,137 @@ async function startApplication(): Promise<void> {
       // Cloudflare sets these headers
       const cfVisitor = req.headers['cf-visitor'] as string;
       const xForwardedProto = req.headers['x-forwarded-proto'];
-      
+
       // Check if request came through HTTPS via Cloudflare
-      if (xForwardedProto === 'https' || (cfVisitor && cfVisitor.includes('"scheme":"https"'))) {
+      if (
+        xForwardedProto === 'https' ||
+        (cfVisitor && cfVisitor.includes('"scheme":"https"'))
+      ) {
         // Force Express to treat this as secure
         Object.defineProperty(req, 'secure', {
-          get: () => true
+          get: () => true,
         });
       }
-      
+
       next();
     });
 
-    // Middleware - skip JSON parsing for salesv2 webhook
-    app.use((req, res, next) => {
-      if (
-        req.path === '/webhook/salesv2' ||
-        req.path === '/webhook/quicknode-registrations' ||
-        req.path === '/webhook/quicknode-renewals'
-      ) {
-        return next(); // Skip JSON parsing for QuickNode webhooks (manual raw-body capture)
-      }
-      return express.json()(req, res, next);
-    });
-    app.use(express.static(path.join(__dirname, '../public'), {
-      setHeaders: (res, filePath) => {
-        if (filePath.endsWith('.js') || filePath.endsWith('.css')) {
-          res.setHeader('Cache-Control', 'no-cache');
-        }
-      }
-    }));
-    
+    // Machine-to-machine deliveries use raw bodies and HMAC authentication.
+    const marketWebhookPaths = new Set([
+      '/webhook/salesv2', '/webhook/quicknode-registrations', '/webhook/quicknode-renewals',
+    ]);
+    const isMarketWebhook = (req: express.Request) =>
+      req.method === 'POST' && marketWebhookPaths.has(req.path.toLowerCase().replace(/\/$/, ''));
+    const parseJson = express.json();
+    app.use((req, res, next) => isMarketWebhook(req) ? next() : parseJson(req, res, next));
+    app.use(
+      express.static(path.join(__dirname, '../public'), {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.js') || filePath.endsWith('.css')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
+
     // Session configuration for SIWE authentication using PostgreSQL
     const PgSession = pgSession(session);
     const pgSessionStore = new PgSession({
       pool: databaseService.pgPool, // Reuse our existing connection pool
       tableName: 'session', // Standard express-session table
-      createTableIfMissing: true
+      createTableIfMissing: true,
     });
 
     // Detect if we should use secure cookies
     // In production: only if actually using HTTPS (not just NODE_ENV=production)
     // This handles localhost testing with production flag
-    const useSecureCookies = config.nodeEnv === 'production' && !config.siwe.domain.includes('localhost');
-    
-    logger.info(`Session config: secure=${useSecureCookies}, sameSite=${useSecureCookies ? 'none' : 'lax'}, env=${config.nodeEnv}, domain=${config.siwe.domain}`);
-    
-    app.use(session({
+    const useSecureCookies =
+      config.nodeEnv === 'production' &&
+      !config.siwe.domain.includes('localhost');
+
+    logger.info(
+      `Session config: secure=${useSecureCookies}, sameSite=${useSecureCookies ? 'none' : 'lax'}, env=${config.nodeEnv}, domain=${config.siwe.domain}`
+    );
+
+    const dashboardSession = session({
       store: pgSessionStore,
       secret: config.siwe.sessionSecret,
       resave: false,
-      saveUninitialized: true, // Save session even before any data is stored
-      cookie: { 
+      saveUninitialized: false, // The nonce request starts the wallet session.
+      cookie: {
         secure: useSecureCookies,
         httpOnly: true,
         sameSite: useSecureCookies ? 'none' : 'lax', // 'none' only with secure
         maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
         // Don't set domain - let Express handle it automatically
-        path: '/'
+        path: '/',
       },
-      name: 'ens-bot-session'
-    }));
+      name: 'ens-bot-session',
+    });
+    app.use((req, res, next) => isMarketWebhook(req) ? next() : dashboardSession(req, res, next));
 
     // Security headers
-    app.use(helmet({
-      contentSecurityPolicy: {
-        directives: {
-          defaultSrc: ["'self'"],
-          styleSrc: ["'self'", "'unsafe-inline'", "https://cdn.jsdelivr.net"],
-          scriptSrc: ["'self'", "'unsafe-inline'", "https://cdn.ethers.io", "https://unpkg.com"],
-          imgSrc: ["'self'", "data:", "https:", "http:"],
-          connectSrc: ["'self'"],
-          fontSrc: ["'self'", "https://cdn.jsdelivr.net"],
+    app.use(
+      helmet({
+        contentSecurityPolicy: {
+          directives: {
+            defaultSrc: ["'self'"],
+            styleSrc: ["'self'", "'unsafe-inline'", 'https://cdn.jsdelivr.net'],
+            scriptSrc: [
+              "'self'",
+              "'unsafe-inline'",
+              'https://cdn.ethers.io',
+              'https://unpkg.com',
+            ],
+            imgSrc: ["'self'", 'data:', 'https:', 'http:'],
+            connectSrc: ["'self'"],
+            fontSrc: ["'self'", 'https://cdn.jsdelivr.net'],
+          },
         },
-      },
-      hsts: {
-        maxAge: 31536000,
-        includeSubDomains: true,
-      }
-    }));
+        hsts: {
+          maxAge: 31536000,
+          includeSubDomains: true,
+        },
+      })
+    );
 
-    // CORS configuration  
-    app.use(cors({
-      origin: function(origin, callback) {
-        // Allow requests with no origin (like mobile apps or curl)
-        if (!origin) return callback(null, true);
-        
-        // In production, only allow specific origins
-        if (config.nodeEnv === 'production' && !origin.includes('localhost')) {
-          const allowedOrigins = [
-            `https://${config.siwe.domain}`,
-            `http://${config.siwe.domain}`,
-            // Also allow the domain with www
-            `https://www.${config.siwe.domain}`,
-            `http://www.${config.siwe.domain}`,
-          ];
-          
-          if (allowedOrigins.includes(origin)) {
-            callback(null, true);
+    // CORS configuration
+    app.use(
+      cors({
+        origin: function (origin, callback) {
+          // Allow requests with no origin (like mobile apps or curl)
+          if (!origin) return callback(null, true);
+
+          // In production, only allow specific origins
+          if (
+            config.nodeEnv === 'production' &&
+            !origin.includes('localhost')
+          ) {
+            const allowedOrigins = [
+              `https://${config.siwe.domain}`,
+              `http://${config.siwe.domain}`,
+              // Also allow the domain with www
+              `https://www.${config.siwe.domain}`,
+              `http://www.${config.siwe.domain}`,
+            ];
+
+            if (allowedOrigins.includes(origin)) {
+              callback(null, true);
+            } else {
+              logger.warn(
+                `CORS blocked request from origin: ${origin} (allowed: ${allowedOrigins.join(', ')}). Check SIWE_DOMAIN env var if this origin should be allowed.`
+              );
+              callback(new Error('Not allowed by CORS'));
+            }
           } else {
-            logger.warn(`CORS blocked request from origin: ${origin} (allowed: ${allowedOrigins.join(', ')}). Check SIWE_DOMAIN env var if this origin should be allowed.`);
-            callback(new Error('Not allowed by CORS'));
+            // In development or localhost, allow
+            callback(null, true);
           }
-        } else {
-          // In development or localhost, allow
-          callback(null, true);
-        }
-      },
-      credentials: true,
-      optionsSuccessStatus: 200
-    }));
+        },
+        credentials: true,
+        optionsSuccessStatus: 200,
+      })
+    );
 
     // Create auth middleware instances
     const requireAuth = createAuthMiddleware(siweService);
@@ -280,33 +345,43 @@ async function startApplication(): Promise<void> {
 
     // Basic health check endpoint
     app.get('/health', (req, res) => {
-      res.json({ 
-        status: 'healthy', 
+      res.json({
+        status: 'healthy',
         timestamp: new Date().toISOString(),
         environment: config.nodeEnv,
         contracts: config.contracts.length,
-        contractAddresses: config.contracts
+        contractAddresses: config.contracts,
       });
     });
 
     // SIWE Authentication Routes
+    app.use('/api/siwe', (_req, res, next) => {
+      res.set('Cache-Control', 'no-store');
+      next();
+    });
 
     // Generate nonce for SIWE message (no rate limit - only verify needs it)
     app.get('/api/siwe/nonce', (req, res) => {
       try {
+        const { address } = req.query;
+        if (address !== undefined && (typeof address !== 'string' || !isAddress(address))) {
+          return res.status(400).json({ error: 'Invalid Ethereum address' });
+        }
         const nonce = generateNonce();
         req.session.nonce = nonce;
-        
+
         // Debug logging
-        logger.info(`Session debug - ID: ${req.sessionID}, Cookie sent: ${!!req.headers.cookie}, Secure: ${req.secure}, Proto: ${req.headers['x-forwarded-proto']}, CF: ${req.headers['cf-visitor'] ? 'yes' : 'no'}`);
-        
+        logger.info(
+          `Session debug - ID: ${req.sessionID}, Cookie sent: ${!!req.headers.cookie}, Secure: ${req.secure}, Proto: ${req.headers['x-forwarded-proto']}, CF: ${req.headers['cf-visitor'] ? 'yes' : 'no'}`
+        );
+
         // Explicitly save session to ensure nonce is persisted
         req.session.save((err) => {
           if (err) {
             logger.error('Failed to save session with nonce:', err);
             return res.status(500).json({ error: 'Failed to save session' });
           }
-          res.json({ nonce });
+          res.json({ nonce, address: address ? getAddress(address) : undefined });
           logger.info('Generated SIWE nonce'); // Removed sensitive data
         });
       } catch (error: any) {
@@ -320,44 +395,60 @@ async function startApplication(): Promise<void> {
       try {
         const { message, signature } = req.body;
         const nonce = req.session.nonce;
-        
+
         // Debug logging
-        logger.info(`Verify debug - Session ID: ${req.sessionID}, Has nonce: ${!!nonce}, Cookie sent: ${!!req.headers.cookie}`);
+        logger.info(
+          `Verify debug - Session ID: ${req.sessionID}, Has nonce: ${!!nonce}, Cookie sent: ${!!req.headers.cookie}`
+        );
 
         if (!message || !signature) {
-          return res.status(400).json({ error: 'Message and signature required' });
+          return res
+            .status(400)
+            .json({ error: 'Message and signature required' });
         }
 
         if (!nonce) {
-          logger.warn(`No nonce in session. Session data: ${JSON.stringify(req.session)}`);
-          return res.status(400).json({ error: 'Nonce not found. Please generate a new nonce.' });
+          logger.warn(
+            `No nonce in session. Session data: ${JSON.stringify(req.session)}`
+          );
+          return res
+            .status(400)
+            .json({ error: 'Nonce not found. Please generate a new nonce.' });
         }
 
         // Verify SIWE signature
-        const result = await siweService.verifyMessage(message, signature, nonce);
-        
+        const result = await siweService.verifyMessage(
+          message,
+          signature,
+          nonce
+        );
+
         if (!result.success || !result.address) {
-          return res.status(401).json({ error: result.error || 'Invalid signature' });
+          return res
+            .status(401)
+            .json({ error: result.error || 'Invalid signature' });
         }
 
         // Check whitelist
         if (!siweService.isWhitelisted(result.address)) {
           logger.warn('SIWE login attempt by non-whitelisted address'); // Removed address
-          return res.status(403).json({ error: 'Address not authorized for admin access' });
+          return res
+            .status(403)
+            .json({ error: 'Address not authorized for admin access' });
         }
 
         // Create session
         const sessionId = await siweService.createSession(result.address);
         req.session.siweSessionId = sessionId;
         req.session.address = result.address;
-        
+
         // Clear nonce
         delete req.session.nonce;
-        
-        res.json({ 
-          success: true, 
+
+        res.json({
+          success: true,
           address: result.address,
-          message: 'Successfully authenticated'
+          message: 'Successfully authenticated',
         });
 
         logger.info('✅ SIWE authentication successful'); // Removed address
@@ -371,24 +462,24 @@ async function startApplication(): Promise<void> {
     app.get('/api/siwe/me', async (req, res) => {
       try {
         const sessionId = req.session.siweSessionId;
-        
+
         if (!sessionId) {
-          return res.status(401).json({ error: 'Not authenticated' });
+          return res.json({ authenticated: false });
         }
 
         const isValid = await siweService.validateSession(sessionId);
-        if (!isValid) {
+        if (!isValid || !req.session.address || !siweService.isWhitelisted(req.session.address)) {
           // Clear invalid session
           req.session.destroy((err) => {
             if (err) logger.error('Error destroying session:', err);
           });
-          return res.status(401).json({ error: 'Session expired' });
+          return res.json({ authenticated: false });
         }
 
-        res.json({ 
+        res.json({
           authenticated: true,
           address: req.session.address,
-          sessionId: sessionId
+          sessionId: sessionId,
         });
       } catch (error: any) {
         logger.error('Error checking SIWE session:', error.message);
@@ -400,18 +491,18 @@ async function startApplication(): Promise<void> {
     app.post('/api/siwe/logout', async (req, res) => {
       try {
         const sessionId = req.session.siweSessionId;
-        
+
         if (sessionId) {
           await siweService.deleteSession(sessionId);
           logger.info('🚪 SIWE session logged out'); // Removed sessionId
         }
-        
+
         req.session.destroy((err) => {
           if (err) {
             logger.error('Error destroying session:', err);
             return res.status(500).json({ error: 'Logout failed' });
           }
-          
+
           res.json({ success: true, message: 'Logged out successfully' });
         });
       } catch (error: any) {
@@ -422,9 +513,9 @@ async function startApplication(): Promise<void> {
 
     // Get contract configuration
     app.get('/api/contracts', (req, res) => {
-      res.json({ 
+      res.json({
         success: true,
-        contracts: MONITORED_CONTRACTS
+        contracts: MONITORED_CONTRACTS,
       });
     });
 
@@ -434,21 +525,21 @@ async function startApplication(): Promise<void> {
         const startTime = Date.now();
         const ethPrice = await alchemyService.getETHPriceUSD();
         const fetchTime = Date.now() - startTime;
-        
+
         res.json({
           success: true,
           message: 'Alchemy ETH price fetched successfully',
           data: {
             ethPriceUsd: ethPrice,
             fetchTimeMs: fetchTime,
-            timestamp: new Date().toISOString()
-          }
+            timestamp: new Date().toISOString(),
+          },
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
           message: 'Error fetching ETH price from Alchemy',
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -464,70 +555,89 @@ async function startApplication(): Promise<void> {
         if (!type) {
           return res.status(400).json({
             success: false,
-            error: 'Missing required parameter: type'
+            error: 'Missing required parameter: type',
           });
         }
 
-        if (type !== 'sale' && type !== 'registration' && type !== 'bid' && type !== 'renewal') {
+        if (
+          type !== 'sale' &&
+          type !== 'registration' &&
+          type !== 'bid' &&
+          type !== 'renewal'
+        ) {
           return res.status(400).json({
             success: false,
-            error: 'Invalid type. Must be "sale", "registration", "bid", or "renewal"'
+            error:
+              'Invalid type. Must be "sale", "registration", "bid", or "renewal"',
           });
         }
 
         if (type === 'renewal') {
-          if (!txHash || typeof txHash !== 'string' || !txHash.startsWith('0x')) {
+          if (
+            !txHash ||
+            typeof txHash !== 'string' ||
+            !txHash.startsWith('0x')
+          ) {
             return res.status(400).json({
               success: false,
-              error: 'For type=renewal, "txHash" query param is required (must start with 0x)'
+              error:
+                'For type=renewal, "txHash" query param is required (must start with 0x)',
             });
           }
         } else {
           if (!id) {
             return res.status(400).json({
               success: false,
-              error: 'Missing required parameter: id'
+              error: 'Missing required parameter: id',
             });
           }
         }
 
-        const transactionId = type !== 'renewal' ? parseInt(id as string, 10) : 0;
+        const transactionId =
+          type !== 'renewal' ? parseInt(id as string, 10) : 0;
         if (type !== 'renewal' && isNaN(transactionId)) {
           return res.status(400).json({
             success: false,
-            error: 'Invalid id. Must be a number'
+            error: 'Invalid id. Must be a number',
           });
         }
 
-        const recordKey = type === 'renewal' ? (txHash as string) : transactionId;
+        const recordKey =
+          type === 'renewal' ? (txHash as string) : transactionId;
         logger.info(`🔍 AI Reply Preview requested: ${type} ${recordKey}`);
 
         // Step 1: Fetch transaction(s) from database. Renewals fetch all rows for the tx
         // and the array is the unit-of-work.
         logger.debug('   Fetching transaction from database...');
         let renewals: ENSRenewal[] = [];
-        const transaction = type === 'sale'
-          ? await databaseService.getSaleById(transactionId)
-          : type === 'registration'
-          ? await databaseService.getRegistrationById(transactionId)
-          : type === 'bid'
-          ? await databaseService.getBidById(transactionId)
-          : null;
+        const transaction =
+          type === 'sale'
+            ? await databaseService.getSaleById(transactionId)
+            : type === 'registration'
+              ? await databaseService.getRegistrationById(transactionId)
+              : type === 'bid'
+                ? await databaseService.getBidById(transactionId)
+                : null;
 
         if (type === 'renewal') {
-          renewals = await databaseService.getRenewalsByTxHash(txHash as string);
+          renewals = await databaseService.getRenewalsByTxHash(
+            txHash as string
+          );
           if (renewals.length === 0) {
             return res.status(404).json({
               success: false,
-              error: `No renewal rows found for tx ${(txHash as string).slice(0, 12)}…`
+              error: `No renewal rows found for tx ${(txHash as string).slice(0, 12)}…`,
             });
           }
           // Sort by per-name cost desc — matches the format used downstream
-          renewals.sort((a, b) => parseFloat(b.costEth || '0') - parseFloat(a.costEth || '0'));
+          renewals.sort(
+            (a, b) =>
+              parseFloat(b.costEth || '0') - parseFloat(a.costEth || '0')
+          );
         } else if (!transaction) {
           return res.status(404).json({
             success: false,
-            error: `${type} with id ${transactionId} not found`
+            error: `${type} with id ${transactionId} not found`,
           });
         }
 
@@ -536,31 +646,47 @@ async function startApplication(): Promise<void> {
         const isRegistration = type === 'registration';
         const isBid = type === 'bid';
         const isRenewal = type === 'renewal';
-        
-        const sale = isSale ? transaction as ProcessedSale : null;
-        const registration = isRegistration ? transaction as ENSRegistration : null;
-        const bid = isBid ? transaction as ENSBid : null;
+
+        const sale = isSale ? (transaction as ProcessedSale) : null;
+        const registration = isRegistration
+          ? (transaction as ENSRegistration)
+          : null;
+        const bid = isBid ? (transaction as ENSBid) : null;
 
         const tokenName = isRenewal
           ? renewals[0].fullName // Top-by-cost name (representative)
-          : isSale 
-          ? (sale!.nftName || 'Unknown') 
-          : isRegistration 
-          ? registration!.fullName 
-          : (bid!.ensName || 'Unknown');
-        logger.debug(`   Found transaction: ${tokenName}${isRenewal ? ` (+ ${renewals.length - 1} more in tx)` : ''}`);
+          : isSale
+            ? sale!.nftName || 'Unknown'
+            : isRegistration
+              ? registration!.fullName
+              : bid!.ensName || 'Unknown';
+        logger.debug(
+          `   Found transaction: ${tokenName}${isRenewal ? ` (+ ${renewals.length - 1} more in tx)` : ''}`
+        );
 
         // Step 3: Prepare event data for context building
         const eventData = isRenewal
           ? (() => {
               const sample = renewals[0];
-              const totalEth = renewals.reduce((sum, r) => sum + parseFloat(r.costEth || '0'), 0);
-              const totalUsd = renewals.reduce((sum, r) => sum + parseFloat(r.costUsd || '0'), 0);
-              const topNames = renewals.slice(0, 3).map(r => ({ name: r.fullName, costEth: parseFloat(r.costEth || '0') }));
-              const allNames = renewals.map(r => r.fullName);
+              const totalEth = renewals.reduce(
+                (sum, r) => sum + parseFloat(r.costEth || '0'),
+                0
+              );
+              const totalUsd = renewals.reduce(
+                (sum, r) => sum + parseFloat(r.costUsd || '0'),
+                0
+              );
+              const topNames = renewals
+                .slice(0, 3)
+                .map((r) => ({
+                  name: r.fullName,
+                  costEth: parseFloat(r.costEth || '0'),
+                }));
+              const allNames = renewals.map((r) => r.fullName);
               const recipientAddress =
                 sample.ownerAddress &&
-                sample.ownerAddress.toLowerCase() !== sample.renewerAddress.toLowerCase()
+                sample.ownerAddress.toLowerCase() !==
+                  sample.renewerAddress.toLowerCase()
                   ? sample.ownerAddress
                   : undefined;
               return {
@@ -574,30 +700,62 @@ async function startApplication(): Promise<void> {
                 sellerAddress: undefined as string | undefined,
                 recipientAddress,
                 txHash: sample.transactionHash,
-                renewalContext: { nameCount: renewals.length, topNames, allNames }
+                renewalContext: {
+                  nameCount: renewals.length,
+                  topNames,
+                  allNames,
+                },
               };
             })()
           : {
               type: type as 'sale' | 'registration' | 'bid',
               tokenName,
-              price: parseFloat(isSale ? sale!.priceAmount : isRegistration ? (registration!.costEth || '0') : bid!.priceDecimal),
-              priceUsd: parseFloat(isSale ? (sale!.priceUsd || '0') : isRegistration ? (registration!.costUsd || '0') : (bid!.priceUsd || '0')),
-              currency: isSale ? (sale!.currencySymbol || 'ETH') : isBid ? (bid!.currencySymbol || 'ETH') : 'ETH',
-              timestamp: isBid 
-                ? new Date(bid!.createdAtApi).getTime() / 1000 
-                : new Date((sale || registration)!.blockTimestamp).getTime() / 1000,
-              buyerAddress: isSale ? sale!.buyerAddress : isRegistration ? (registration!.executorAddress || registration!.ownerAddress) : bid!.makerAddress,
+              price: parseFloat(
+                isSale
+                  ? sale!.priceAmount
+                  : isRegistration
+                    ? registration!.costEth || '0'
+                    : bid!.priceDecimal
+              ),
+              priceUsd: parseFloat(
+                isSale
+                  ? sale!.priceUsd || '0'
+                  : isRegistration
+                    ? registration!.costUsd || '0'
+                    : bid!.priceUsd || '0'
+              ),
+              currency: isSale
+                ? sale!.currencySymbol || 'ETH'
+                : isBid
+                  ? bid!.currencySymbol || 'ETH'
+                  : 'ETH',
+              timestamp: isBid
+                ? new Date(bid!.createdAtApi).getTime() / 1000
+                : new Date((sale || registration)!.blockTimestamp).getTime() /
+                  1000,
+              buyerAddress: isSale
+                ? sale!.buyerAddress
+                : isRegistration
+                  ? registration!.executorAddress || registration!.ownerAddress
+                  : bid!.makerAddress,
               sellerAddress: isSale ? sale!.sellerAddress : undefined,
-              recipientAddress: isRegistration && registration!.executorAddress &&
-                registration!.executorAddress.toLowerCase() !== registration!.ownerAddress.toLowerCase()
-                ? registration!.ownerAddress
-                : undefined,
-              txHash: isBid ? undefined : (sale || registration)!.transactionHash
+              recipientAddress:
+                isRegistration &&
+                registration!.executorAddress &&
+                registration!.executorAddress.toLowerCase() !==
+                  registration!.ownerAddress.toLowerCase()
+                  ? registration!.ownerAddress
+                  : undefined,
+              txHash: isBid
+                ? undefined
+                : (sale || registration)!.transactionHash,
             };
 
         // Step 3: Fetch activity data from Grails API
-        const { GrailsApiService } = await import('./services/grailsApiService');
-        
+        const { GrailsApiService } = await import(
+          './services/grailsApiService'
+        );
+
         logger.debug('   Fetching token activity from Grails API...');
         const tokenResult = await GrailsApiService.getNameActivity(
           eventData.tokenName,
@@ -610,7 +768,11 @@ async function startApplication(): Promise<void> {
           { limit: 50, maxPages: 50 }
         );
 
-        let sellerResult: { activities: TokenActivity[]; incomplete: boolean; pagesFetched: number } | null = null;
+        let sellerResult: {
+          activities: TokenActivity[];
+          incomplete: boolean;
+          pagesFetched: number;
+        } | null = null;
         if (eventData.sellerAddress) {
           logger.debug('   Fetching seller activity from Grails API...');
           sellerResult = await GrailsApiService.getAddressActivity(
@@ -620,14 +782,22 @@ async function startApplication(): Promise<void> {
         }
 
         // Fetch holdings from Grails
-        const buyerHoldings = await GrailsApiService.getENSHoldings(eventData.buyerAddress, { limit: 50, maxPages: 20 });
+        const buyerHoldings = await GrailsApiService.getENSHoldings(
+          eventData.buyerAddress,
+          { limit: 50, maxPages: 20 }
+        );
         const sellerHoldings = eventData.sellerAddress
-          ? await GrailsApiService.getENSHoldings(eventData.sellerAddress, { limit: 50, maxPages: 20 })
+          ? await GrailsApiService.getENSHoldings(eventData.sellerAddress, {
+              limit: 50,
+              maxPages: 20,
+            })
           : null;
 
         // Step 4: Build LLM context using DataProcessingService
         logger.debug('   Building LLM context...');
-        const { dataProcessingService } = await import('./services/dataProcessingService');
+        const { dataProcessingService } = await import(
+          './services/dataProcessingService'
+        );
         const ensWorkerService = new ENSWorkerService();
         const llmContext = await dataProcessingService.buildLLMContext(
           eventData,
@@ -641,11 +811,11 @@ async function startApplication(): Promise<void> {
             sellerDataIncomplete: sellerResult?.incomplete || false,
             tokenDataUnavailable: false,
             buyerDataUnavailable: false,
-            sellerDataUnavailable: false
+            sellerDataUnavailable: false,
           },
           {
             buyerHoldings: buyerHoldings || null,
-            sellerHoldings: sellerHoldings || null
+            sellerHoldings: sellerHoldings || null,
           }
         );
 
@@ -665,7 +835,7 @@ async function startApplication(): Promise<void> {
                   nameCount: renewals.length,
                   totalPrice: eventData.price,
                   totalPriceUsd: eventData.priceUsd,
-                  blockTimestamp: renewals[0].blockTimestamp
+                  blockTimestamp: renewals[0].blockTimestamp,
                 }
               : {
                   id: transaction!.id,
@@ -674,40 +844,47 @@ async function startApplication(): Promise<void> {
                   price: eventData.price,
                   priceUsd: eventData.priceUsd,
                   txHash: eventData.txHash,
-                  blockTimestamp: isBid ? bid!.createdAtApi : (sale || registration)!.blockTimestamp
+                  blockTimestamp: isBid
+                    ? bid!.createdAtApi
+                    : (sale || registration)!.blockTimestamp,
                 },
             dataFetched: {
               tokenActivities: tokenResult.activities.length,
               buyerActivities: buyerResult.activities.length,
-              sellerActivities: sellerResult?.activities.length || 0
+              sellerActivities: sellerResult?.activities.length || 0,
             },
-            llmContext: llmContext
-          }
+            llmContext: llmContext,
+          },
         });
-
       } catch (error: any) {
         logger.error('❌ AI Reply Preview error:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
 
     // In-memory tracking for background AI reply generation tasks.
     // Prevents Railway proxy timeouts by returning immediately and letting the dashboard poll.
-    const aiGenerationTasks = new Map<string, {
-      status: 'generating' | 'completed' | 'failed';
-      startedAt: number;
-      replyId?: number;
-      error?: string;
-    }>();
+    const aiGenerationTasks = new Map<
+      string,
+      {
+        status: 'generating' | 'completed' | 'failed';
+        startedAt: number;
+        replyId?: number;
+        error?: string;
+      }
+    >();
 
     const AI_TASK_TTL = 30 * 60 * 1000; // clean up finished tasks after 30 min
     function cleanupStaleTasks() {
       const now = Date.now();
       for (const [key, task] of aiGenerationTasks) {
-        if (task.status !== 'generating' && now - task.startedAt > AI_TASK_TTL) {
+        if (
+          task.status !== 'generating' &&
+          now - task.startedAt > AI_TASK_TTL
+        ) {
           aiGenerationTasks.delete(key);
         }
       }
@@ -720,19 +897,21 @@ async function startApplication(): Promise<void> {
         tokens: {
           prompt: reply.promptTokens,
           completion: reply.completionTokens,
-          total: reply.totalTokens
+          total: reply.totalTokens,
         },
         modelUsed: reply.modelUsed,
         status: reply.status,
         createdAt: reply.createdAt,
         nameResearchId: reply.nameResearchId || null,
-        nameResearch: reply.nameResearch || ''
+        nameResearch: reply.nameResearch || '',
       };
     }
 
     function normalizeEnsNameForResearch(name: string): string {
       const trimmedName = name.trim();
-      return trimmedName.toLowerCase().endsWith('.eth') ? trimmedName : `${trimmedName}.eth`;
+      return trimmedName.toLowerCase().endsWith('.eth')
+        ? trimmedName
+        : `${trimmedName}.eth`;
     }
 
     async function resolveAIReplyResearchName(
@@ -746,8 +925,11 @@ async function startApplication(): Promise<void> {
       }
 
       if (type === 'registration') {
-        const registration = await databaseService.getRegistrationById(transactionId);
-        return registration?.fullName ? normalizeEnsNameForResearch(registration.fullName) : null;
+        const registration =
+          await databaseService.getRegistrationById(transactionId);
+        return registration?.fullName
+          ? normalizeEnsNameForResearch(registration.fullName)
+          : null;
       }
 
       if (type === 'bid') {
@@ -759,8 +941,12 @@ async function startApplication(): Promise<void> {
         const renewals = await databaseService.getRenewalsByTxHash(txHash);
         if (renewals.length === 0) return null;
 
-        renewals.sort((a, b) => parseFloat(b.costEth || '0') - parseFloat(a.costEth || '0'));
-        return renewals[0].fullName ? normalizeEnsNameForResearch(renewals[0].fullName) : null;
+        renewals.sort(
+          (a, b) => parseFloat(b.costEth || '0') - parseFloat(a.costEth || '0')
+        );
+        return renewals[0].fullName
+          ? normalizeEnsNameForResearch(renewals[0].fullName)
+          : null;
       }
 
       return null;
@@ -771,23 +957,42 @@ async function startApplication(): Promise<void> {
         const { type, id, txHash } = req.query;
 
         if (!type || typeof type !== 'string') {
-          return res.status(400).json({ success: false, error: 'Missing type query param' });
+          return res
+            .status(400)
+            .json({ success: false, error: 'Missing type query param' });
         }
 
-        if (type !== 'sale' && type !== 'registration' && type !== 'bid' && type !== 'renewal') {
+        if (
+          type !== 'sale' &&
+          type !== 'registration' &&
+          type !== 'bid' &&
+          type !== 'renewal'
+        ) {
           return res.status(400).json({
             success: false,
-            error: 'Invalid type. Must be "sale", "registration", "bid", or "renewal"'
+            error:
+              'Invalid type. Must be "sale", "registration", "bid", or "renewal"',
           });
         }
 
         const isRenewal = type === 'renewal';
         if (isRenewal) {
-          if (!txHash || typeof txHash !== 'string' || !txHash.startsWith('0x')) {
-            return res.status(400).json({ success: false, error: 'For type=renewal, "txHash" query param is required' });
+          if (
+            !txHash ||
+            typeof txHash !== 'string' ||
+            !txHash.startsWith('0x')
+          ) {
+            return res
+              .status(400)
+              .json({
+                success: false,
+                error: 'For type=renewal, "txHash" query param is required',
+              });
           }
         } else if (!id) {
-          return res.status(400).json({ success: false, error: 'Missing id query param' });
+          return res
+            .status(400)
+            .json({ success: false, error: 'Missing id query param' });
         }
 
         const transactionId = !isRenewal ? parseInt(id as string, 10) : 0;
@@ -795,9 +1000,18 @@ async function startApplication(): Promise<void> {
           return res.status(400).json({ success: false, error: 'Invalid id' });
         }
 
-        const ensName = await resolveAIReplyResearchName(type, transactionId, txHash as string | undefined);
+        const ensName = await resolveAIReplyResearchName(
+          type,
+          transactionId,
+          txHash as string | undefined
+        );
         if (!ensName) {
-          return res.status(404).json({ success: false, error: 'Could not resolve ENS name for selected item' });
+          return res
+            .status(404)
+            .json({
+              success: false,
+              error: 'Could not resolve ENS name for selected item',
+            });
         }
 
         const research = await databaseService.getNameResearch(ensName);
@@ -811,9 +1025,9 @@ async function startApplication(): Promise<void> {
                 text: research.researchText,
                 researchedAt: research.researchedAt,
                 updatedAt: research.updatedAt,
-                source: research.source
+                source: research.source,
               }
-            : null
+            : null,
         });
       } catch (error: any) {
         logger.error('❌ AI Reply name research preview error:', error.message);
@@ -826,37 +1040,57 @@ async function startApplication(): Promise<void> {
     // For renewal: pass `txHash` (string) instead of `id` — renewals are tx-keyed.
     app.post('/api/ai-reply-generate', requireAuth, async (req, res) => {
       try {
-        const { type, id, txHash, forceRegenerate, redoNameResearch, forceNameResearch } = req.body;
-        const shouldRedoNameResearch = Boolean(redoNameResearch || forceNameResearch);
+        const {
+          type,
+          id,
+          txHash,
+          forceRegenerate,
+          redoNameResearch,
+          forceNameResearch,
+        } = req.body;
+        const shouldRedoNameResearch = Boolean(
+          redoNameResearch || forceNameResearch
+        );
 
         // Validate inputs
         if (!type) {
           return res.status(400).json({
             success: false,
-            error: 'Missing required parameter: type'
+            error: 'Missing required parameter: type',
           });
         }
 
-        if (type !== 'sale' && type !== 'registration' && type !== 'bid' && type !== 'renewal') {
+        if (
+          type !== 'sale' &&
+          type !== 'registration' &&
+          type !== 'bid' &&
+          type !== 'renewal'
+        ) {
           return res.status(400).json({
             success: false,
-            error: 'Invalid type. Must be "sale", "registration", "bid", or "renewal"'
+            error:
+              'Invalid type. Must be "sale", "registration", "bid", or "renewal"',
           });
         }
 
         const isRenewal = type === 'renewal';
         if (isRenewal) {
-          if (!txHash || typeof txHash !== 'string' || !txHash.startsWith('0x')) {
+          if (
+            !txHash ||
+            typeof txHash !== 'string' ||
+            !txHash.startsWith('0x')
+          ) {
             return res.status(400).json({
               success: false,
-              error: 'For type=renewal, "txHash" body field is required (must start with 0x)'
+              error:
+                'For type=renewal, "txHash" body field is required (must start with 0x)',
             });
           }
         } else {
           if (!id) {
             return res.status(400).json({
               success: false,
-              error: 'Missing required parameter: id'
+              error: 'Missing required parameter: id',
             });
           }
         }
@@ -865,11 +1099,13 @@ async function startApplication(): Promise<void> {
         if (!isRenewal && isNaN(transactionId)) {
           return res.status(400).json({
             success: false,
-            error: 'Invalid id. Must be a number'
+            error: 'Invalid id. Must be a number',
           });
         }
 
-        const recordKey: number | string = isRenewal ? (txHash as string) : transactionId;
+        const recordKey: number | string = isRenewal
+          ? (txHash as string)
+          : transactionId;
         const taskKey = `${type}-${recordKey}`;
         logger.info(
           `🤖 AI Reply Generation requested: ${type} ${recordKey}` +
@@ -882,32 +1118,39 @@ async function startApplication(): Promise<void> {
         if (!aiEnabled) {
           return res.status(403).json({
             success: false,
-            error: 'AI replies are currently disabled. Enable them in admin settings.'
+            error:
+              'AI replies are currently disabled. Enable them in admin settings.',
           });
         }
 
         // Check if reply already exists
-        const existingReply = type === 'sale'
-          ? await databaseService.getAIReplyBySaleId(transactionId)
-          : type === 'registration'
-          ? await databaseService.getAIReplyByRegistrationId(transactionId)
-          : type === 'bid'
-          ? await databaseService.getAIReplyByBidId(transactionId)
-          : await databaseService.getAIReplyByRenewalTxHash(txHash as string);
+        const existingReply =
+          type === 'sale'
+            ? await databaseService.getAIReplyBySaleId(transactionId)
+            : type === 'registration'
+              ? await databaseService.getAIReplyByRegistrationId(transactionId)
+              : type === 'bid'
+                ? await databaseService.getAIReplyByBidId(transactionId)
+                : await databaseService.getAIReplyByRenewalTxHash(
+                    txHash as string
+                  );
 
         if (existingReply && !forceRegenerate) {
           logger.info(`   Reply already exists (ID: ${existingReply.id})`);
           return res.json({
             success: true,
             alreadyExists: true,
-            message: 'Reply already exists. Set forceRegenerate=true to generate a new one.',
-            reply: formatAIReplyPayload(existingReply)
+            message:
+              'Reply already exists. Set forceRegenerate=true to generate a new one.',
+            reply: formatAIReplyPayload(existingReply),
           });
         }
 
         // If forceRegenerate, delete existing reply so the new one is the only row
         if (forceRegenerate && existingReply) {
-          logger.info(`   Deleting existing reply (ID: ${existingReply.id}, status: ${existingReply.status}) before regenerating...`);
+          logger.info(
+            `   Deleting existing reply (ID: ${existingReply.id}, status: ${existingReply.status}) before regenerating...`
+          );
           await databaseService.pgPool.query(
             'DELETE FROM ai_replies WHERE id = $1',
             [existingReply.id]
@@ -921,17 +1164,25 @@ async function startApplication(): Promise<void> {
           return res.json({
             success: true,
             status: 'generating',
-            message: 'Generation already in progress. Poll /api/ai-reply-status for updates.'
+            message:
+              'Generation already in progress. Poll /api/ai-reply-status for updates.',
           });
         }
 
         // Mark task as generating
-        aiGenerationTasks.set(taskKey, { status: 'generating', startedAt: Date.now() });
+        aiGenerationTasks.set(taskKey, {
+          status: 'generating',
+          startedAt: Date.now(),
+        });
         cleanupStaleTasks();
 
         // Fire off generation in the background (do NOT await)
-        const { AIReplyService: AIReplySvc } = await import('./services/aiReplyService');
-        const { dataProcessingService: dps } = await import('./services/dataProcessingService');
+        const { AIReplyService: AIReplySvc } = await import(
+          './services/aiReplyService'
+        );
+        const { dataProcessingService: dps } = await import(
+          './services/dataProcessingService'
+        );
         const bgOpenaiService = new OpenAIService();
         const bgEnsWorkerService = new ENSWorkerService();
 
@@ -944,31 +1195,46 @@ async function startApplication(): Promise<void> {
           bgEnsWorkerService
         );
 
-        bgAiReplyService.generateReply(
-          type as 'sale' | 'registration' | 'bid' | 'renewal',
-          recordKey,
-          { forceNameResearch: shouldRedoNameResearch }
-        ).then(async (replyId) => {
-          aiGenerationTasks.set(taskKey, { status: 'completed', startedAt: Date.now(), replyId });
-          logger.info(`✅ Background AI generation completed for ${taskKey} → reply ${replyId}`);
-        }).catch((error: any) => {
-          aiGenerationTasks.set(taskKey, { status: 'failed', startedAt: Date.now(), error: error.message });
-          logger.error(`❌ Background AI generation failed for ${taskKey}: ${error.message}`);
-        });
+        bgAiReplyService
+          .generateReply(
+            type as 'sale' | 'registration' | 'bid' | 'renewal',
+            recordKey,
+            { forceNameResearch: shouldRedoNameResearch }
+          )
+          .then(async (replyId) => {
+            aiGenerationTasks.set(taskKey, {
+              status: 'completed',
+              startedAt: Date.now(),
+              replyId,
+            });
+            logger.info(
+              `✅ Background AI generation completed for ${taskKey} → reply ${replyId}`
+            );
+          })
+          .catch((error: any) => {
+            aiGenerationTasks.set(taskKey, {
+              status: 'failed',
+              startedAt: Date.now(),
+              error: error.message,
+            });
+            logger.error(
+              `❌ Background AI generation failed for ${taskKey}: ${error.message}`
+            );
+          });
 
         // Return immediately — dashboard will poll /api/ai-reply-status
         res.json({
           success: true,
           status: 'generating',
-          message: 'AI reply generation started. Poll /api/ai-reply-status for updates.'
+          message:
+            'AI reply generation started. Poll /api/ai-reply-status for updates.',
         });
-
       } catch (error: any) {
         logger.error('❌ AI Reply Generation error:', error.message);
         logger.error(error.stack);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -981,16 +1247,29 @@ async function startApplication(): Promise<void> {
         const { type, id, txHash } = req.query;
 
         if (!type) {
-          return res.status(400).json({ success: false, error: 'Missing type query param' });
+          return res
+            .status(400)
+            .json({ success: false, error: 'Missing type query param' });
         }
 
         const isRenewal = type === 'renewal';
         if (isRenewal) {
-          if (!txHash || typeof txHash !== 'string' || !txHash.startsWith('0x')) {
-            return res.status(400).json({ success: false, error: 'For type=renewal, "txHash" query param is required' });
+          if (
+            !txHash ||
+            typeof txHash !== 'string' ||
+            !txHash.startsWith('0x')
+          ) {
+            return res
+              .status(400)
+              .json({
+                success: false,
+                error: 'For type=renewal, "txHash" query param is required',
+              });
           }
         } else if (!id) {
-          return res.status(400).json({ success: false, error: 'Missing id query param' });
+          return res
+            .status(400)
+            .json({ success: false, error: 'Missing id query param' });
         }
 
         const transactionId = !isRenewal ? parseInt(id as string, 10) : 0;
@@ -998,7 +1277,9 @@ async function startApplication(): Promise<void> {
           return res.status(400).json({ success: false, error: 'Invalid id' });
         }
 
-        const recordKey: number | string = isRenewal ? (txHash as string) : transactionId;
+        const recordKey: number | string = isRenewal
+          ? (txHash as string)
+          : transactionId;
         const taskKey = `${type}-${recordKey}`;
 
         // 1. Check in-memory task map first (covers in-progress and recently finished tasks)
@@ -1006,11 +1287,19 @@ async function startApplication(): Promise<void> {
 
         if (task?.status === 'generating') {
           const elapsed = Math.round((Date.now() - task.startedAt) / 1000);
-          return res.json({ success: true, status: 'generating', elapsedSeconds: elapsed });
+          return res.json({
+            success: true,
+            status: 'generating',
+            elapsedSeconds: elapsed,
+          });
         }
 
         if (task?.status === 'failed') {
-          return res.json({ success: true, status: 'failed', error: task.error });
+          return res.json({
+            success: true,
+            status: 'failed',
+            error: task.error,
+          });
         }
 
         // 2. If task completed, fetch the specific reply by ID (avoids returning a stale row)
@@ -1020,34 +1309,36 @@ async function startApplication(): Promise<void> {
             return res.json({
               success: true,
               status: 'completed',
-              reply: formatAIReplyPayload(taskReply)
+              reply: formatAIReplyPayload(taskReply),
             });
           }
         }
 
         // 3. Fallback: check database by transaction ID / tx_hash (covers task map already
         //    cleaned up, or generation that finished between polls)
-        const reply = type === 'sale'
-          ? await databaseService.getAIReplyBySaleId(transactionId)
-          : type === 'registration'
-          ? await databaseService.getAIReplyByRegistrationId(transactionId)
-          : type === 'bid'
-          ? await databaseService.getAIReplyByBidId(transactionId)
-          : type === 'renewal'
-          ? await databaseService.getAIReplyByRenewalTxHash(txHash as string)
-          : null;
+        const reply =
+          type === 'sale'
+            ? await databaseService.getAIReplyBySaleId(transactionId)
+            : type === 'registration'
+              ? await databaseService.getAIReplyByRegistrationId(transactionId)
+              : type === 'bid'
+                ? await databaseService.getAIReplyByBidId(transactionId)
+                : type === 'renewal'
+                  ? await databaseService.getAIReplyByRenewalTxHash(
+                      txHash as string
+                    )
+                  : null;
 
         if (reply) {
           return res.json({
             success: true,
             status: 'completed',
-            reply: formatAIReplyPayload(reply)
+            reply: formatAIReplyPayload(reply),
           });
         }
 
         // 3. Nothing found — no task running and no reply in DB
         return res.json({ success: true, status: 'idle' });
-
       } catch (error: any) {
         logger.error('❌ AI Reply Status error:', error.message);
         res.status(500).json({ success: false, error: error.message });
@@ -1063,7 +1354,7 @@ async function startApplication(): Promise<void> {
         if (!replyId) {
           return res.status(400).json({
             success: false,
-            error: 'Missing required parameter: replyId'
+            error: 'Missing required parameter: replyId',
           });
         }
 
@@ -1071,11 +1362,13 @@ async function startApplication(): Promise<void> {
         if (isNaN(numericReplyId)) {
           return res.status(400).json({
             success: false,
-            error: 'Invalid replyId. Must be a number'
+            error: 'Invalid replyId. Must be a number',
           });
         }
 
-        logger.info(`📤 Manual AI Reply Post requested: Reply ID ${numericReplyId}`);
+        logger.info(
+          `📤 Manual AI Reply Post requested: Reply ID ${numericReplyId}`
+        );
 
         // Step 1: Fetch the reply from database
         const result = await databaseService.pgPool.query(
@@ -1086,7 +1379,7 @@ async function startApplication(): Promise<void> {
         if (result.rows.length === 0) {
           return res.status(404).json({
             success: false,
-            error: `AI reply with ID ${numericReplyId} not found`
+            error: `AI reply with ID ${numericReplyId} not found`,
           });
         }
 
@@ -1097,7 +1390,7 @@ async function startApplication(): Promise<void> {
           return res.status(400).json({
             success: false,
             error: 'This reply has already been posted to Twitter',
-            tweetId: reply.reply_tweet_id
+            tweetId: reply.reply_tweet_id,
           });
         }
 
@@ -1105,12 +1398,14 @@ async function startApplication(): Promise<void> {
         if (!reply.original_tweet_id) {
           return res.status(400).json({
             success: false,
-            error: 'Cannot post reply: original tweet ID is missing'
+            error: 'Cannot post reply: original tweet ID is missing',
           });
         }
 
         // Step 4: Post to Twitter
-        logger.debug(`   Posting reply to Twitter (in reply to ${reply.original_tweet_id})...`);
+        logger.debug(
+          `   Posting reply to Twitter (in reply to ${reply.original_tweet_id})...`
+        );
         const tweetResult = await twitterService.postReply(
           reply.reply_text,
           reply.original_tweet_id
@@ -1120,10 +1415,13 @@ async function startApplication(): Promise<void> {
           throw new Error(`Failed to post reply: ${tweetResult.error}`);
         }
 
-        logger.info(`   ✅ Reply posted to Twitter - ID: ${tweetResult.tweetId}`);
+        logger.info(
+          `   ✅ Reply posted to Twitter - ID: ${tweetResult.tweetId}`
+        );
 
         // Step 5: Update database with posted status
-        await databaseService.pgPool.query(`
+        await databaseService.pgPool.query(
+          `
           UPDATE ai_replies 
           SET 
             reply_tweet_id = $1,
@@ -1131,28 +1429,30 @@ async function startApplication(): Promise<void> {
             posted_at = NOW(),
             error_message = NULL
           WHERE id = $2
-        `, [tweetResult.tweetId, numericReplyId]);
+        `,
+          [tweetResult.tweetId, numericReplyId]
+        );
 
-        logger.info(`✅ AI reply posted successfully (Reply ID: ${numericReplyId}, Tweet ID: ${tweetResult.tweetId})`);
+        logger.info(
+          `✅ AI reply posted successfully (Reply ID: ${numericReplyId}, Tweet ID: ${tweetResult.tweetId})`
+        );
 
         // Step 6: Return success response
         res.json({
           success: true,
           message: 'AI reply posted to Twitter successfully',
           tweetId: tweetResult.tweetId,
-          replyId: numericReplyId
+          replyId: numericReplyId,
         });
-
       } catch (error: any) {
         logger.error('❌ AI Reply Post error:', error.message);
         logger.error(error.stack);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
-
 
     app.get('/api/stats', requireAuth, async (req, res) => {
       try {
@@ -1160,12 +1460,12 @@ async function startApplication(): Promise<void> {
         const recentSales = await databaseService.getRecentSales(10);
         res.json({
           success: true,
-          data: { database: dbStats, recentSales }
+          data: { database: dbStats, recentSales },
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1177,12 +1477,12 @@ async function startApplication(): Promise<void> {
         res.json({
           success: true,
           data: recentSales,
-          count: recentSales.length
+          count: recentSales.length,
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1190,16 +1490,17 @@ async function startApplication(): Promise<void> {
     app.get('/api/unposted-registrations', requireAuth, async (req, res) => {
       try {
         const limit = parseInt(req.query.limit as string) || 500; // Increased for testing
-        const recentRegistrations = await databaseService.getRecentRegistrations(limit); // Changed to get ALL registrations
+        const recentRegistrations =
+          await databaseService.getRecentRegistrations(limit); // Changed to get ALL registrations
         res.json({
           success: true,
           data: recentRegistrations,
-          count: recentRegistrations.length
+          count: recentRegistrations.length,
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1213,14 +1514,26 @@ async function startApplication(): Promise<void> {
         // that was missed by the auto-post window.
         const maxAgeHours = parseInt(req.query.maxAgeHours as string) || 24;
 
-        const txHashes = await databaseService.getUnpostedRenewalTxHashes(limit, maxAgeHours);
+        const txHashes = await databaseService.getUnpostedRenewalTxHashes(
+          limit,
+          maxAgeHours
+        );
         // Fan out to fetch all rows per tx, then aggregate.
         const txGroups = await Promise.all(
           txHashes.map(async (txHash) => {
             const rows = await databaseService.getRenewalsByTxHash(txHash);
-            const totalEth = rows.reduce((sum, r) => sum + parseFloat(r.costEth || '0'), 0);
-            const totalUsd = rows.reduce((sum, r) => sum + parseFloat(r.costUsd || '0'), 0);
-            const sorted = [...rows].sort((a, b) => parseFloat(b.costEth || '0') - parseFloat(a.costEth || '0'));
+            const totalEth = rows.reduce(
+              (sum, r) => sum + parseFloat(r.costEth || '0'),
+              0
+            );
+            const totalUsd = rows.reduce(
+              (sum, r) => sum + parseFloat(r.costUsd || '0'),
+              0
+            );
+            const sorted = [...rows].sort(
+              (a, b) =>
+                parseFloat(b.costEth || '0') - parseFloat(a.costEth || '0')
+            );
             return {
               txHash,
               renewerAddress: rows[0]?.renewerAddress,
@@ -1229,13 +1542,13 @@ async function startApplication(): Promise<void> {
               nameCount: rows.length,
               totalCostEth: totalEth.toFixed(8),
               totalCostUsd: totalUsd > 0 ? totalUsd.toFixed(2) : null,
-              names: sorted.map(r => ({
+              names: sorted.map((r) => ({
                 ensName: r.ensName,
                 fullName: r.fullName,
                 costEth: r.costEth,
                 costUsd: r.costUsd,
-                ownerAddress: r.ownerAddress
-              }))
+                ownerAddress: r.ownerAddress,
+              })),
             };
           })
         );
@@ -1243,12 +1556,12 @@ async function startApplication(): Promise<void> {
         res.json({
           success: true,
           data: txGroups,
-          count: txGroups.length
+          count: txGroups.length,
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1259,12 +1572,12 @@ async function startApplication(): Promise<void> {
         const status = schedulerService.getStatus();
         res.json({
           success: true,
-          data: status
+          data: status,
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1274,12 +1587,12 @@ async function startApplication(): Promise<void> {
         await schedulerService.start();
         res.json({
           success: true,
-          message: 'Scheduler started'
+          message: 'Scheduler started',
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1289,12 +1602,12 @@ async function startApplication(): Promise<void> {
         await schedulerService.stop();
         res.json({
           success: true,
-          message: 'Scheduler stopped'
+          message: 'Scheduler stopped',
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1304,12 +1617,12 @@ async function startApplication(): Promise<void> {
         await schedulerService.forceStop();
         res.json({
           success: true,
-          message: 'Scheduler force stopped - all activity halted'
+          message: 'Scheduler force stopped - all activity halted',
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1319,12 +1632,12 @@ async function startApplication(): Promise<void> {
         schedulerService.resetErrorCounter();
         res.json({
           success: true,
-          message: 'Error counter reset'
+          message: 'Error counter reset',
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1337,8 +1650,9 @@ async function startApplication(): Promise<void> {
             success: true,
             data: {
               enabled: false,
-              message: 'Grails API Service not configured (GRAILS_API_URL not set)'
-            }
+              message:
+                'Grails API Service not configured (GRAILS_API_URL not set)',
+            },
           });
           return;
         }
@@ -1346,12 +1660,12 @@ async function startApplication(): Promise<void> {
         const status = grailsApiService.getStatus();
         res.json({
           success: true,
-          data: status
+          data: status,
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1367,29 +1681,30 @@ async function startApplication(): Promise<void> {
         if (typeof enabled !== 'boolean') {
           return res.status(400).json({
             success: false,
-            error: 'enabled must be a boolean'
+            error: 'enabled must be a boolean',
           });
         }
 
         await apiToggleService.setTwitterEnabled(enabled);
-        
-        logger.info(`Twitter API ${enabled ? 'enabled' : 'disabled'} via admin toggle`);
-        
+
+        logger.info(
+          `Twitter API ${enabled ? 'enabled' : 'disabled'} via admin toggle`
+        );
+
         const state = apiToggleService.getState();
         res.json({
           success: true,
           twitterEnabled: state.twitterEnabled,
-          autoPostingEnabled: state.autoPostingEnabled
+          autoPostingEnabled: state.autoPostingEnabled,
         });
       } catch (error: any) {
         logger.error('Toggle Twitter API error:', error);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
-
 
     app.post('/api/admin/toggle-openai', requireAuth, async (req, res) => {
       try {
@@ -1397,86 +1712,100 @@ async function startApplication(): Promise<void> {
         if (typeof enabled !== 'boolean') {
           return res.status(400).json({
             success: false,
-            error: 'enabled must be a boolean'
+            error: 'enabled must be a boolean',
           });
         }
 
         await apiToggleService.setOpenAIEnabled(enabled);
-        logger.info(`OpenAI API ${enabled ? 'enabled' : 'disabled'} via admin toggle`);
-        
+        logger.info(
+          `OpenAI API ${enabled ? 'enabled' : 'disabled'} via admin toggle`
+        );
+
         const state = apiToggleService.getState();
         res.json({
           success: true,
-          openaiEnabled: state.openaiEnabled
+          openaiEnabled: state.openaiEnabled,
         });
       } catch (error: any) {
         logger.error('Toggle OpenAI API error:', error);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
 
-    app.post('/api/admin/toggle-auto-posting', requireAuth, async (req, res) => {
-      try {
-        const { enabled } = req.body;
-        if (typeof enabled !== 'boolean') {
-          return res.status(400).json({
+    app.post(
+      '/api/admin/toggle-auto-posting',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const { enabled } = req.body;
+          if (typeof enabled !== 'boolean') {
+            return res.status(400).json({
+              success: false,
+              error: 'enabled must be a boolean',
+            });
+          }
+
+          await apiToggleService.setAutoPostingEnabled(enabled);
+          logger.info(
+            `Auto-posting ${enabled ? 'enabled' : 'disabled'} via admin toggle`
+          );
+
+          const state = apiToggleService.getState();
+          res.json({
+            success: true,
+            autoPostingEnabled: state.autoPostingEnabled,
+          });
+        } catch (error: any) {
+          logger.error('Toggle auto-posting error:', error);
+          res.status(500).json({
             success: false,
-            error: 'enabled must be a boolean'
+            error: error.message,
           });
         }
-
-        await apiToggleService.setAutoPostingEnabled(enabled);
-        logger.info(`Auto-posting ${enabled ? 'enabled' : 'disabled'} via admin toggle`);
-        
-        const state = apiToggleService.getState();
-        res.json({
-          success: true,
-          autoPostingEnabled: state.autoPostingEnabled
-        });
-      } catch (error: any) {
-        logger.error('Toggle auto-posting error:', error);
-        res.status(500).json({
-          success: false,
-          error: error.message
-        });
       }
-    });
+    );
 
-    app.post('/api/admin/toggle-ai-auto-posting', requireAuth, async (req, res) => {
-      try {
-        const { enabled } = req.body;
-        if (typeof enabled !== 'boolean') {
-          return res.status(400).json({
+    app.post(
+      '/api/admin/toggle-ai-auto-posting',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const { enabled } = req.body;
+          if (typeof enabled !== 'boolean') {
+            return res.status(400).json({
+              success: false,
+              error: 'enabled must be a boolean',
+            });
+          }
+
+          await apiToggleService.setAIAutoPostingEnabled(enabled);
+          logger.info(
+            `AI auto-posting ${enabled ? 'enabled' : 'disabled'} via admin toggle`
+          );
+
+          const state = apiToggleService.getState();
+          res.json({
+            success: true,
+            aiAutoPostingEnabled: state.aiAutoPostingEnabled,
+          });
+        } catch (error: any) {
+          logger.error('Toggle AI auto-posting error:', error);
+          res.status(500).json({
             success: false,
-            error: 'enabled must be a boolean'
+            error: error.message,
           });
         }
-
-        await apiToggleService.setAIAutoPostingEnabled(enabled);
-        logger.info(`AI auto-posting ${enabled ? 'enabled' : 'disabled'} via admin toggle`);
-        
-        const state = apiToggleService.getState();
-        res.json({
-          success: true,
-          aiAutoPostingEnabled: state.aiAutoPostingEnabled
-        });
-      } catch (error: any) {
-        logger.error('Toggle AI auto-posting error:', error);
-        res.status(500).json({
-          success: false,
-          error: error.message
-        });
       }
-    });
+    );
 
     app.get('/api/admin/toggle-status', requireAuth, (req, res) => {
       const state = apiToggleService.getState();
       res.json({
         success: true,
-        ...state
+        ...state,
       });
     });
 
@@ -1487,22 +1816,22 @@ async function startApplication(): Promise<void> {
         if (typeof enabled !== 'boolean') {
           return res.status(400).json({
             success: false,
-            error: 'Invalid enabled value'
+            error: 'Invalid enabled value',
           });
         }
 
         await databaseService.setAIRepliesEnabled(enabled);
-        
+
         logger.info(`AI Replies ${enabled ? 'enabled' : 'disabled'}`);
         res.json({
           success: true,
-          enabled: enabled
+          enabled: enabled,
         });
       } catch (error: any) {
         logger.error('Failed to toggle AI replies:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1510,8 +1839,10 @@ async function startApplication(): Promise<void> {
     app.get('/api/admin/ai-replies-status', requireAuth, async (req, res) => {
       try {
         const enabled = await databaseService.isAIRepliesEnabled();
-        const openaiConfigured = !!(process.env.OPENROUTER_API_KEY && process.env.OPENAI_API_KEY);
-        
+        const openaiConfigured = !!(
+          process.env.OPENROUTER_API_KEY && process.env.OPENAI_API_KEY
+        );
+
         // Get count of generated replies
         const recentReplies = await databaseService.getRecentAIReplies(1000);
         const generatedCount = recentReplies.length;
@@ -1520,13 +1851,13 @@ async function startApplication(): Promise<void> {
           success: true,
           enabled: enabled,
           openaiConfigured: openaiConfigured,
-          generatedCount: generatedCount
+          generatedCount: generatedCount,
         });
       } catch (error: any) {
         logger.error('Failed to get AI replies status:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1544,30 +1875,36 @@ async function startApplication(): Promise<void> {
      * whether the service was injected into the scheduler, plus last
      * generated_at if there's a pending row. Powers the dashboard status panel.
      */
-    app.get('/api/admin/weekly-summary/status', requireAuth, async (req, res) => {
-      try {
-        const autoEnabled = APIToggleService.getInstance().isWeeklySummaryAutoEnabled();
-        const schedulerStatus = schedulerService.getStatus();
-        const pending = await databaseService.getCurrentPendingWeeklySummary();
+    app.get(
+      '/api/admin/weekly-summary/status',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const autoEnabled =
+            APIToggleService.getInstance().isWeeklySummaryAutoEnabled();
+          const schedulerStatus = schedulerService.getStatus();
+          const pending =
+            await databaseService.getCurrentPendingWeeklySummary();
 
-        res.json({
-          success: true,
-          autoEnabled,
-          schedulerRunning: schedulerStatus.isRunning,
-          weeklySummaryServiceInjected: schedulerStatus.weeklySummaryEnabled,
-          nextGenRunTime: schedulerStatus.nextWeeklyGenRunTime,
-          nextPostRunTime: schedulerStatus.nextWeeklyPostRunTime,
-          pendingExists: !!pending,
-          pendingId: pending?.id ?? null,
-          pendingGeneratedAt: pending?.generatedAt ?? null,
-          pendingWeekStart: pending?.weekStart ?? null,
-          pendingWeekEnd: pending?.weekEnd ?? null,
-        });
-      } catch (error: any) {
-        logger.error('Failed to get weekly summary status:', error.message);
-        res.status(500).json({ success: false, error: error.message });
+          res.json({
+            success: true,
+            autoEnabled,
+            schedulerRunning: schedulerStatus.isRunning,
+            weeklySummaryServiceInjected: schedulerStatus.weeklySummaryEnabled,
+            nextGenRunTime: schedulerStatus.nextWeeklyGenRunTime,
+            nextPostRunTime: schedulerStatus.nextWeeklyPostRunTime,
+            pendingExists: !!pending,
+            pendingId: pending?.id ?? null,
+            pendingGeneratedAt: pending?.generatedAt ?? null,
+            pendingWeekStart: pending?.weekStart ?? null,
+            pendingWeekEnd: pending?.weekEnd ?? null,
+          });
+        } catch (error: any) {
+          logger.error('Failed to get weekly summary status:', error.message);
+          res.status(500).json({ success: false, error: error.message });
+        }
       }
-    });
+    );
 
     /**
      * GET /api/admin/weekly-summary/pending
@@ -1575,72 +1912,85 @@ async function startApplication(): Promise<void> {
      * tweets with section tags + char counts) so the dashboard can render
      * a preview pane. Returns 404 if no pending row exists.
      */
-    app.get('/api/admin/weekly-summary/pending', requireAuth, async (req, res) => {
-      try {
-        const pending = await databaseService.getCurrentPendingWeeklySummary();
-        if (!pending) {
-          return res.status(404).json({
-            success: false,
-            error: 'No pending weekly summary found',
+    app.get(
+      '/api/admin/weekly-summary/pending',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const pending =
+            await databaseService.getCurrentPendingWeeklySummary();
+          if (!pending) {
+            return res.status(404).json({
+              success: false,
+              error: 'No pending weekly summary found',
+            });
+          }
+          res.json({
+            success: true,
+            summary: {
+              id: pending.id,
+              weekStart: pending.weekStart,
+              weekEnd: pending.weekEnd,
+              status: pending.status,
+              generatedAt: pending.generatedAt,
+              tweets: pending.tweets.map((t) => ({
+                section: t.section,
+                text: t.text,
+                charCount: t.text.length,
+                postedTweetId: t.postedTweetId ?? null,
+              })),
+              modelUsed: pending.modelUsed,
+              promptTokens: pending.promptTokens,
+              completionTokens: pending.completionTokens,
+              costUsd: pending.costUsd,
+              errorMessage: pending.errorMessage,
+            },
           });
+        } catch (error: any) {
+          logger.error('Failed to get pending weekly summary:', error.message);
+          res.status(500).json({ success: false, error: error.message });
         }
-        res.json({
-          success: true,
-          summary: {
-            id: pending.id,
-            weekStart: pending.weekStart,
-            weekEnd: pending.weekEnd,
-            status: pending.status,
-            generatedAt: pending.generatedAt,
-            tweets: pending.tweets.map(t => ({
-              section: t.section,
-              text: t.text,
-              charCount: t.text.length,
-              postedTweetId: t.postedTweetId ?? null,
-            })),
-            modelUsed: pending.modelUsed,
-            promptTokens: pending.promptTokens,
-            completionTokens: pending.completionTokens,
-            costUsd: pending.costUsd,
-            errorMessage: pending.errorMessage,
-          },
-        });
-      } catch (error: any) {
-        logger.error('Failed to get pending weekly summary:', error.message);
-        res.status(500).json({ success: false, error: error.message });
       }
-    });
+    );
 
     /**
      * GET /api/admin/weekly-summary/history?limit=12
      * Returns the most recent N summaries (any status) for the history list.
      * Includes per-tweet IDs so the UI can deep-link to twitter.com/i/status/{id}.
      */
-    app.get('/api/admin/weekly-summary/history', requireAuth, async (req, res) => {
-      try {
-        const rawLimit = parseInt(req.query.limit as string, 10);
-        const limit = Number.isFinite(rawLimit) && rawLimit > 0 && rawLimit <= 100 ? rawLimit : 12;
-        const history = await databaseService.getWeeklySummariesHistory(limit);
-        res.json({
-          success: true,
-          summaries: history.map(s => ({
-            id: s.id,
-            weekStart: s.weekStart,
-            weekEnd: s.weekEnd,
-            status: s.status,
-            generatedAt: s.generatedAt,
-            postedAt: s.postedAt ?? null,
-            tweetCount: s.tweets.length,
-            postedTweetIds: s.tweets.map(t => t.postedTweetId ?? null),
-            costUsd: s.costUsd,
-            errorMessage: s.errorMessage ?? null,
-          })),
-        });
-      } catch (error: any) {
-        logger.error('Failed to get weekly summary history:', error.message);
-        res.status(500).json({ success: false, error: error.message });
+    app.get(
+      '/api/admin/weekly-summary/history',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const rawLimit = parseInt(req.query.limit as string, 10);
+          const limit =
+            Number.isFinite(rawLimit) && rawLimit > 0 && rawLimit <= 100
+              ? rawLimit
+              : 12;
+          const history =
+            await databaseService.getWeeklySummariesHistory(limit);
+          res.json({
+            success: true,
+            summaries: history.map((s) => ({
+              id: s.id,
+              weekStart: s.weekStart,
+              weekEnd: s.weekEnd,
+              status: s.status,
+              generatedAt: s.generatedAt,
+              postedAt: s.postedAt ?? null,
+              tweetCount: s.tweets.length,
+              postedTweetIds: s.tweets.map((t) => t.postedTweetId ?? null),
+              costUsd: s.costUsd,
+              errorMessage: s.errorMessage ?? null,
+            })),
+          });
+        } catch (error: any) {
+          logger.error('Failed to get weekly summary history:', error.message);
+          res.status(500).json({ success: false, error: error.message });
+        }
       }
-    });
+    );
 
     /**
      * POST /api/admin/weekly-summary/generate
@@ -1650,35 +2000,43 @@ async function startApplication(): Promise<void> {
      * the new pending row id. ~1-3 minutes for a typical run (LLM + Twitter
      * API + Grails analytics) — the dashboard should show a spinner.
      */
-    app.post('/api/admin/weekly-summary/generate', requireAuth, async (req, res) => {
-      try {
-        const svc = req.app.locals.weeklySummaryService;
-        if (!svc) {
-          return res.status(503).json({
-            success: false,
-            error: 'WeeklySummaryService is not initialized',
-          });
-        }
-        const { weekStart, weekEnd } = req.body ?? {};
-        const start = weekStart ? new Date(weekStart) : undefined;
-        const end = weekEnd ? new Date(weekEnd) : undefined;
+    app.post(
+      '/api/admin/weekly-summary/generate',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const svc = req.app.locals.weeklySummaryService;
+          if (!svc) {
+            return res.status(503).json({
+              success: false,
+              error: 'WeeklySummaryService is not initialized',
+            });
+          }
+          const { weekStart, weekEnd } = req.body ?? {};
+          const start = weekStart ? new Date(weekStart) : undefined;
+          const end = weekEnd ? new Date(weekEnd) : undefined;
 
-        // Validate any provided dates parse cleanly.
-        if (weekStart && start && Number.isNaN(start.getTime())) {
-          return res.status(400).json({ success: false, error: 'Invalid weekStart date' });
-        }
-        if (weekEnd && end && Number.isNaN(end.getTime())) {
-          return res.status(400).json({ success: false, error: 'Invalid weekEnd date' });
-        }
+          // Validate any provided dates parse cleanly.
+          if (weekStart && start && Number.isNaN(start.getTime())) {
+            return res
+              .status(400)
+              .json({ success: false, error: 'Invalid weekStart date' });
+          }
+          if (weekEnd && end && Number.isNaN(end.getTime())) {
+            return res
+              .status(400)
+              .json({ success: false, error: 'Invalid weekEnd date' });
+          }
 
-        logger.info(`📰 [admin] Manual weekly summary generation triggered`);
-        const id = await svc.generate(start, end);
-        res.json({ success: true, id });
-      } catch (error: any) {
-        logger.error('Failed to generate weekly summary:', error.message);
-        res.status(500).json({ success: false, error: error.message });
+          logger.info(`📰 [admin] Manual weekly summary generation triggered`);
+          const id = await svc.generate(start, end);
+          res.json({ success: true, id });
+        } catch (error: any) {
+          logger.error('Failed to generate weekly summary:', error.message);
+          res.status(500).json({ success: false, error: error.message });
+        }
       }
-    });
+    );
 
     /**
      * POST /api/admin/weekly-summary/post
@@ -1686,78 +2044,97 @@ async function startApplication(): Promise<void> {
      * Posts the thread. Idempotent: re-runs safely; resumes from where a
      * partial-failure run left off.
      */
-    app.post('/api/admin/weekly-summary/post', requireAuth, async (req, res) => {
-      try {
-        const svc = req.app.locals.weeklySummaryService;
-        if (!svc) {
-          return res.status(503).json({
-            success: false,
-            error: 'WeeklySummaryService is not initialized',
-          });
-        }
-
-        let id: number | undefined = req.body?.id;
-        if (id === undefined) {
-          const pending = await databaseService.getCurrentPendingWeeklySummary();
-          if (!pending) {
-            return res.status(404).json({
+    app.post(
+      '/api/admin/weekly-summary/post',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const svc = req.app.locals.weeklySummaryService;
+          if (!svc) {
+            return res.status(503).json({
               success: false,
-              error: 'No pending weekly summary to post (and no id provided)',
+              error: 'WeeklySummaryService is not initialized',
             });
           }
-          id = pending.id;
-        }
-        if (typeof id !== 'number' || !Number.isFinite(id)) {
-          return res.status(400).json({ success: false, error: 'Invalid summary id' });
-        }
 
-        logger.info(`📰 [admin] Manual weekly summary post triggered for id=${id}`);
-        await svc.post(id);
-        res.json({ success: true, id });
-      } catch (error: any) {
-        logger.error('Failed to post weekly summary:', error.message);
-        res.status(500).json({ success: false, error: error.message });
+          let id: number | undefined = req.body?.id;
+          if (id === undefined) {
+            const pending =
+              await databaseService.getCurrentPendingWeeklySummary();
+            if (!pending) {
+              return res.status(404).json({
+                success: false,
+                error: 'No pending weekly summary to post (and no id provided)',
+              });
+            }
+            id = pending.id;
+          }
+          if (typeof id !== 'number' || !Number.isFinite(id)) {
+            return res
+              .status(400)
+              .json({ success: false, error: 'Invalid summary id' });
+          }
+
+          logger.info(
+            `📰 [admin] Manual weekly summary post triggered for id=${id}`
+          );
+          await svc.post(id);
+          res.json({ success: true, id });
+        } catch (error: any) {
+          logger.error('Failed to post weekly summary:', error.message);
+          res.status(500).json({ success: false, error: error.message });
+        }
       }
-    });
+    );
 
     /**
      * POST /api/admin/weekly-summary/discard
      * Body: { id?: number } — defaults to the current pending summary.
      * Marks the row as 'discarded'. Refuses if status is 'posted' or in-flight.
      */
-    app.post('/api/admin/weekly-summary/discard', requireAuth, async (req, res) => {
-      try {
-        const svc = req.app.locals.weeklySummaryService;
-        if (!svc) {
-          return res.status(503).json({
-            success: false,
-            error: 'WeeklySummaryService is not initialized',
-          });
-        }
-
-        let id: number | undefined = req.body?.id;
-        if (id === undefined) {
-          const pending = await databaseService.getCurrentPendingWeeklySummary();
-          if (!pending) {
-            return res.status(404).json({
+    app.post(
+      '/api/admin/weekly-summary/discard',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const svc = req.app.locals.weeklySummaryService;
+          if (!svc) {
+            return res.status(503).json({
               success: false,
-              error: 'No pending weekly summary to discard (and no id provided)',
+              error: 'WeeklySummaryService is not initialized',
             });
           }
-          id = pending.id;
-        }
-        if (typeof id !== 'number' || !Number.isFinite(id)) {
-          return res.status(400).json({ success: false, error: 'Invalid summary id' });
-        }
 
-        logger.info(`📰 [admin] Manual weekly summary discard triggered for id=${id}`);
-        await svc.discard(id);
-        res.json({ success: true, id });
-      } catch (error: any) {
-        logger.error('Failed to discard weekly summary:', error.message);
-        res.status(500).json({ success: false, error: error.message });
+          let id: number | undefined = req.body?.id;
+          if (id === undefined) {
+            const pending =
+              await databaseService.getCurrentPendingWeeklySummary();
+            if (!pending) {
+              return res.status(404).json({
+                success: false,
+                error:
+                  'No pending weekly summary to discard (and no id provided)',
+              });
+            }
+            id = pending.id;
+          }
+          if (typeof id !== 'number' || !Number.isFinite(id)) {
+            return res
+              .status(400)
+              .json({ success: false, error: 'Invalid summary id' });
+          }
+
+          logger.info(
+            `📰 [admin] Manual weekly summary discard triggered for id=${id}`
+          );
+          await svc.discard(id);
+          res.json({ success: true, id });
+        } catch (error: any) {
+          logger.error('Failed to discard weekly summary:', error.message);
+          res.status(500).json({ success: false, error: error.message });
+        }
       }
-    });
+    );
 
     /**
      * POST /api/admin/toggle-weekly-summary-auto
@@ -1766,57 +2143,71 @@ async function startApplication(): Promise<void> {
      * Twitter or OpenAI APIs are disabled (same dependency contract as
      * setAIAutoPostingEnabled).
      */
-    app.post('/api/admin/toggle-weekly-summary-auto', requireAuth, async (req, res) => {
-      try {
-        const { enabled } = req.body ?? {};
-        if (typeof enabled !== 'boolean') {
-          return res.status(400).json({
-            success: false,
-            error: 'enabled must be a boolean',
-          });
+    app.post(
+      '/api/admin/toggle-weekly-summary-auto',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const { enabled } = req.body ?? {};
+          if (typeof enabled !== 'boolean') {
+            return res.status(400).json({
+              success: false,
+              error: 'enabled must be a boolean',
+            });
+          }
+
+          await APIToggleService.getInstance().setWeeklySummaryAutoEnabled(
+            enabled
+          );
+          const newState =
+            APIToggleService.getInstance().isWeeklySummaryAutoEnabled();
+          logger.info(
+            `📰 [admin] Weekly summary auto toggle set to ${newState}`
+          );
+
+          res.json({ success: true, enabled: newState });
+        } catch (error: any) {
+          // setWeeklySummaryAutoEnabled throws on dependency violations; surface
+          // the message so the UI can display it.
+          logger.error('Failed to toggle weekly summary auto:', error.message);
+          res.status(400).json({ success: false, error: error.message });
         }
-
-        await APIToggleService.getInstance().setWeeklySummaryAutoEnabled(enabled);
-        const newState = APIToggleService.getInstance().isWeeklySummaryAutoEnabled();
-        logger.info(`📰 [admin] Weekly summary auto toggle set to ${newState}`);
-
-        res.json({ success: true, enabled: newState });
-      } catch (error: any) {
-        // setWeeklySummaryAutoEnabled throws on dependency violations; surface
-        // the message so the UI can display it.
-        logger.error('Failed to toggle weekly summary auto:', error.message);
-        res.status(400).json({ success: false, error: error.message });
       }
-    });
+    );
 
     // Database trigger setup for real-time processing (sales, registrations, bids, AI replies)
     app.post('/api/admin/setup-triggers', requireAuth, async (req, res) => {
       try {
-        logger.info('🔧 Setting up all database triggers for real-time processing...');
-        
+        logger.info(
+          '🔧 Setting up all database triggers for real-time processing...'
+        );
+
         // Set up all notification triggers (same as auto-initialization)
         await databaseService.setupSaleNotificationTriggers();
         await databaseService.setupRegistrationNotificationTriggers();
         await databaseService.setupBidNotificationTriggers();
         await databaseService.setupAIReplyNotificationTriggers(); // Phase 3.4
-        
+
         res.json({
           success: true,
           message: 'All database triggers setup successfully',
           details: {
             salesTrigger: 'new_sale trigger on processed_sales',
-            registrationTrigger: 'new_registration trigger on ens_registrations',
+            registrationTrigger:
+              'new_registration trigger on ens_registrations',
             bidTrigger: 'new_bid trigger on ens_bids',
-            aiReplySalesTrigger: 'posted_sale trigger on processed_sales (Phase 3.4)',
-            aiReplyRegistrationsTrigger: 'posted_registration trigger on ens_registrations (Phase 3.4)'
+            aiReplySalesTrigger:
+              'posted_sale trigger on processed_sales (Phase 3.4)',
+            aiReplyRegistrationsTrigger:
+              'posted_registration trigger on ens_registrations (Phase 3.4)',
           },
-          timestamp: new Date().toISOString()
+          timestamp: new Date().toISOString(),
         });
       } catch (error: any) {
         logger.error('Failed to setup database triggers:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1824,18 +2215,20 @@ async function startApplication(): Promise<void> {
     app.get('/api/admin/check-triggers', requireAuth, async (req, res) => {
       try {
         const isSetup = await databaseService.checkSaleNotificationTriggers();
-        
+
         res.json({
           success: true,
           triggersSetup: isSetup,
-          message: isSetup ? 'Triggers are properly configured' : 'Triggers need to be set up',
-          timestamp: new Date().toISOString()
+          message: isSetup
+            ? 'Triggers are properly configured'
+            : 'Triggers need to be set up',
+          timestamp: new Date().toISOString(),
         });
       } catch (error: any) {
         logger.error('Failed to check database triggers:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1843,17 +2236,17 @@ async function startApplication(): Promise<void> {
     app.get('/api/admin/event-service-status', requireAuth, (req, res) => {
       try {
         const status = databaseEventService.getStatus();
-        
+
         res.json({
           success: true,
           eventService: status,
-          timestamp: new Date().toISOString()
+          timestamp: new Date().toISOString(),
         });
       } catch (error: any) {
         logger.error('Failed to get event service status:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1863,74 +2256,156 @@ async function startApplication(): Promise<void> {
       try {
         // Get all tiers for all transaction types
         const allTiers = await databaseService.getPriceTiers();
-        
+
         // Group by transaction type
         const tiersByType = {
-          sales: allTiers.filter(t => t.transactionType === 'sales'),
-          registrations: allTiers.filter(t => t.transactionType === 'registrations'),
-          bids: allTiers.filter(t => t.transactionType === 'bids')
+          sales: allTiers.filter((t) => t.transactionType === 'sales'),
+          registrations: allTiers.filter(
+            (t) => t.transactionType === 'registrations'
+          ),
+          bids: allTiers.filter((t) => t.transactionType === 'bids'),
         };
-        
+
         res.json({ success: true, tiers: tiersByType });
       } catch (error) {
         logger.error('Failed to get price tiers:', error);
-        res.status(500).json({ success: false, error: 'Failed to get price tiers' });
+        res
+          .status(500)
+          .json({ success: false, error: 'Failed to get price tiers' });
       }
     });
-    
+
     app.post('/api/price-tiers/update', async (req, res) => {
       try {
         const { type, tiers } = req.body;
-        
+
         if (!type || !tiers || !Array.isArray(tiers)) {
-          return res.status(400).json({ success: false, error: 'Invalid tier data' });
+          return res
+            .status(400)
+            .json({ success: false, error: 'Invalid tier data' });
         }
-        
+
         // Update each tier for the specified transaction type
         for (const tier of tiers) {
-          await databaseService.updatePriceTier(type, tier.level, tier.min, tier.max);
+          await databaseService.updatePriceTier(
+            type,
+            tier.level,
+            tier.min,
+            tier.max
+          );
         }
-        
-        res.json({ success: true, message: `${type} price tiers updated successfully` });
+
+        res.json({
+          success: true,
+          message: `${type} price tiers updated successfully`,
+        });
       } catch (error) {
         logger.error('Failed to update price tiers:', error);
-        res.status(500).json({ success: false, error: 'Failed to update price tiers' });
+        res
+          .status(500)
+          .json({ success: false, error: 'Failed to update price tiers' });
       }
     });
-    
+
     // Auto-post settings endpoints - transaction-specific
     app.get('/api/admin/autopost-settings', requireAuth, async (req, res) => {
       try {
         // Load transaction-specific settings from database
         const salesSettings = {
-          enabled: (await databaseService.getSystemState('autopost_sales_enabled') || 'true') === 'true',
-          minEthDefault: parseFloat(await databaseService.getSystemState('autopost_sales_min_eth_default') || '0.1'),
-          minEth10kClub: parseFloat(await databaseService.getSystemState('autopost_sales_min_eth_10k') || '0.5'),
-          minEth999Club: parseFloat(await databaseService.getSystemState('autopost_sales_min_eth_999') || '0.3'),
-          maxAgeHours: parseInt(await databaseService.getSystemState('autopost_sales_max_age_hours') || '1')
+          enabled:
+            ((await databaseService.getSystemState('autopost_sales_enabled')) ||
+              'true') === 'true',
+          minEthDefault: parseFloat(
+            (await databaseService.getSystemState(
+              'autopost_sales_min_eth_default'
+            )) || '0.1'
+          ),
+          minEth10kClub: parseFloat(
+            (await databaseService.getSystemState(
+              'autopost_sales_min_eth_10k'
+            )) || '0.5'
+          ),
+          minEth999Club: parseFloat(
+            (await databaseService.getSystemState(
+              'autopost_sales_min_eth_999'
+            )) || '0.3'
+          ),
+          maxAgeHours: parseInt(
+            (await databaseService.getSystemState(
+              'autopost_sales_max_age_hours'
+            )) || '1'
+          ),
         };
 
         const registrationsSettings = {
-          enabled: (await databaseService.getSystemState('autopost_registrations_enabled') || 'true') === 'true',
-          minEthDefault: parseFloat(await databaseService.getSystemState('autopost_registrations_min_eth_default') || '0.05'),
-          minEth10kClub: parseFloat(await databaseService.getSystemState('autopost_registrations_min_eth_10k') || '0.2'),
-          minEth999Club: parseFloat(await databaseService.getSystemState('autopost_registrations_min_eth_999') || '0.1'),
-          maxAgeHours: parseInt(await databaseService.getSystemState('autopost_registrations_max_age_hours') || '2')
+          enabled:
+            ((await databaseService.getSystemState(
+              'autopost_registrations_enabled'
+            )) || 'true') === 'true',
+          minEthDefault: parseFloat(
+            (await databaseService.getSystemState(
+              'autopost_registrations_min_eth_default'
+            )) || '0.05'
+          ),
+          minEth10kClub: parseFloat(
+            (await databaseService.getSystemState(
+              'autopost_registrations_min_eth_10k'
+            )) || '0.2'
+          ),
+          minEth999Club: parseFloat(
+            (await databaseService.getSystemState(
+              'autopost_registrations_min_eth_999'
+            )) || '0.1'
+          ),
+          maxAgeHours: parseInt(
+            (await databaseService.getSystemState(
+              'autopost_registrations_max_age_hours'
+            )) || '2'
+          ),
         };
 
         const bidsSettings = {
-          enabled: (await databaseService.getSystemState('autopost_bids_enabled') || 'true') === 'true',
-          minEthDefault: parseFloat(await databaseService.getSystemState('autopost_bids_min_eth_default') || '0.2'),
-          minEth10kClub: parseFloat(await databaseService.getSystemState('autopost_bids_min_eth_10k') || '1.0'),
-          minEth999Club: parseFloat(await databaseService.getSystemState('autopost_bids_min_eth_999') || '0.5'),
-          maxAgeHours: parseInt(await databaseService.getSystemState('autopost_bids_max_age_hours') || '24')
+          enabled:
+            ((await databaseService.getSystemState('autopost_bids_enabled')) ||
+              'true') === 'true',
+          minEthDefault: parseFloat(
+            (await databaseService.getSystemState(
+              'autopost_bids_min_eth_default'
+            )) || '0.2'
+          ),
+          minEth10kClub: parseFloat(
+            (await databaseService.getSystemState(
+              'autopost_bids_min_eth_10k'
+            )) || '1.0'
+          ),
+          minEth999Club: parseFloat(
+            (await databaseService.getSystemState(
+              'autopost_bids_min_eth_999'
+            )) || '0.5'
+          ),
+          maxAgeHours: parseInt(
+            (await databaseService.getSystemState(
+              'autopost_bids_max_age_hours'
+            )) || '24'
+          ),
         };
 
         // Renewals: no club tiers (decided: bulk renewals span many clubs).
         const renewalsSettings = {
-          enabled: (await databaseService.getSystemState('autopost_renewals_enabled') || 'true') === 'true',
-          minEthDefault: parseFloat(await databaseService.getSystemState('autopost_renewals_min_eth_default') || '0.1'),
-          maxAgeHours: parseInt(await databaseService.getSystemState('autopost_renewals_max_age_hours') || '4')
+          enabled:
+            ((await databaseService.getSystemState(
+              'autopost_renewals_enabled'
+            )) || 'true') === 'true',
+          minEthDefault: parseFloat(
+            (await databaseService.getSystemState(
+              'autopost_renewals_min_eth_default'
+            )) || '0.1'
+          ),
+          maxAgeHours: parseInt(
+            (await databaseService.getSystemState(
+              'autopost_renewals_max_age_hours'
+            )) || '4'
+          ),
         };
 
         res.json({
@@ -1939,14 +2414,14 @@ async function startApplication(): Promise<void> {
             sales: salesSettings,
             registrations: registrationsSettings,
             bids: bidsSettings,
-            renewals: renewalsSettings
-          }
+            renewals: renewalsSettings,
+          },
         });
       } catch (error: any) {
         logger.error('Failed to load auto-post settings:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -1954,29 +2429,40 @@ async function startApplication(): Promise<void> {
     app.post('/api/admin/autopost-settings', requireAuth, async (req, res) => {
       try {
         const { transactionType, settings } = req.body;
-        
+
         // Validate transaction type
-        if (!['sales', 'registrations', 'bids', 'renewals'].includes(transactionType)) {
+        if (
+          !['sales', 'registrations', 'bids', 'renewals'].includes(
+            transactionType
+          )
+        ) {
           return res.status(400).json({
             success: false,
-            error: 'transactionType must be one of: sales, registrations, bids, renewals'
+            error:
+              'transactionType must be one of: sales, registrations, bids, renewals',
           });
         }
 
-        const { enabled, minEthDefault, minEth10kClub, minEth999Club, maxAgeHours } = settings;
-        
+        const {
+          enabled,
+          minEthDefault,
+          minEth10kClub,
+          minEth999Club,
+          maxAgeHours,
+        } = settings;
+
         // Validate inputs
         if (typeof enabled !== 'boolean') {
           return res.status(400).json({
             success: false,
-            error: 'enabled must be a boolean'
+            error: 'enabled must be a boolean',
           });
         }
 
         if (typeof minEthDefault !== 'number' || minEthDefault < 0) {
           return res.status(400).json({
             success: false,
-            error: 'minEthDefault must be a positive number'
+            error: 'minEthDefault must be a positive number',
           });
         }
 
@@ -1988,47 +2474,76 @@ async function startApplication(): Promise<void> {
           if (typeof minEth10kClub !== 'number' || minEth10kClub < 0) {
             return res.status(400).json({
               success: false,
-              error: 'minEth10kClub must be a positive number'
+              error: 'minEth10kClub must be a positive number',
             });
           }
           if (typeof minEth999Club !== 'number' || minEth999Club < 0) {
             return res.status(400).json({
               success: false,
-              error: 'minEth999Club must be a positive number'
+              error: 'minEth999Club must be a positive number',
             });
           }
         }
-        
-        if (typeof maxAgeHours !== 'number' || maxAgeHours < 1 || maxAgeHours > 168) {
+
+        if (
+          typeof maxAgeHours !== 'number' ||
+          maxAgeHours < 1 ||
+          maxAgeHours > 168
+        ) {
           return res.status(400).json({
             success: false,
-            error: 'maxAgeHours must be between 1 and 168 (1 week)'
+            error: 'maxAgeHours must be between 1 and 168 (1 week)',
           });
         }
-        
+
         // Save transaction-specific settings to database
         const prefix = `autopost_${transactionType}`;
-        await databaseService.setSystemState(`${prefix}_enabled`, enabled.toString());
-        await databaseService.setSystemState(`${prefix}_min_eth_default`, minEthDefault.toString());
+        await databaseService.setSystemState(
+          `${prefix}_enabled`,
+          enabled.toString()
+        );
+        await databaseService.setSystemState(
+          `${prefix}_min_eth_default`,
+          minEthDefault.toString()
+        );
         if (hasClubTiers) {
-          await databaseService.setSystemState(`${prefix}_min_eth_10k`, minEth10kClub.toString());
-          await databaseService.setSystemState(`${prefix}_min_eth_999`, minEth999Club.toString());
+          await databaseService.setSystemState(
+            `${prefix}_min_eth_10k`,
+            minEth10kClub.toString()
+          );
+          await databaseService.setSystemState(
+            `${prefix}_min_eth_999`,
+            minEth999Club.toString()
+          );
         }
-        await databaseService.setSystemState(`${prefix}_max_age_hours`, maxAgeHours.toString());
-        
-        logger.info(`Auto-post ${transactionType} settings updated:`, { enabled, minEthDefault, ...(hasClubTiers ? { minEth10kClub, minEth999Club } : {}), maxAgeHours });
-        
+        await databaseService.setSystemState(
+          `${prefix}_max_age_hours`,
+          maxAgeHours.toString()
+        );
+
+        logger.info(`Auto-post ${transactionType} settings updated:`, {
+          enabled,
+          minEthDefault,
+          ...(hasClubTiers ? { minEth10kClub, minEth999Club } : {}),
+          maxAgeHours,
+        });
+
         res.json({
           success: true,
           message: `Auto-post ${transactionType} settings saved successfully`,
           transactionType,
-          settings: { enabled, minEthDefault, ...(hasClubTiers ? { minEth10kClub, minEth999Club } : {}), maxAgeHours }
+          settings: {
+            enabled,
+            minEthDefault,
+            ...(hasClubTiers ? { minEth10kClub, minEth999Club } : {}),
+            maxAgeHours,
+          },
         });
       } catch (error: any) {
         logger.error('Failed to save auto-post settings:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -2039,13 +2554,13 @@ async function startApplication(): Promise<void> {
         const blacklist = await databaseService.getBidBlacklist();
         res.json({
           success: true,
-          blacklist
+          blacklist,
         });
       } catch (error: any) {
         logger.error('Failed to get bid blacklist:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -2053,11 +2568,11 @@ async function startApplication(): Promise<void> {
     app.post('/api/admin/bid-blacklist', requireAuth, async (req, res) => {
       try {
         const { names } = req.body;
-        
+
         if (!names || !Array.isArray(names)) {
           return res.status(400).json({
             success: false,
-            error: 'names must be an array of strings'
+            error: 'names must be an array of strings',
           });
         }
 
@@ -2072,13 +2587,13 @@ async function startApplication(): Promise<void> {
         res.json({
           success: true,
           message: `Added ${names.length} name(s) to blacklist`,
-          blacklist
+          blacklist,
         });
       } catch (error: any) {
         logger.error('Failed to add to bid blacklist:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -2086,27 +2601,27 @@ async function startApplication(): Promise<void> {
     app.delete('/api/admin/bid-blacklist', requireAuth, async (req, res) => {
       try {
         const { name } = req.body;
-        
+
         if (!name || typeof name !== 'string') {
           return res.status(400).json({
             success: false,
-            error: 'name must be a string'
+            error: 'name must be a string',
           });
         }
 
         await databaseService.removeFromBidBlacklist(name);
         const blacklist = await databaseService.getBidBlacklist();
-        
+
         res.json({
           success: true,
           message: `Removed "${name}" from blacklist`,
-          blacklist
+          blacklist,
         });
       } catch (error: any) {
         logger.error('Failed to remove from bid blacklist:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -2117,13 +2632,13 @@ async function startApplication(): Promise<void> {
         const blacklist = await databaseService.getAddressBlacklist();
         res.json({
           success: true,
-          blacklist
+          blacklist,
         });
       } catch (error: any) {
         logger.error('Failed to get address blacklist:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -2131,11 +2646,11 @@ async function startApplication(): Promise<void> {
     app.post('/api/admin/address-blacklist', requireAuth, async (req, res) => {
       try {
         const { addresses } = req.body;
-        
+
         if (!addresses || !Array.isArray(addresses)) {
           return res.status(400).json({
             success: false,
-            error: 'addresses must be an array of strings'
+            error: 'addresses must be an array of strings',
           });
         }
 
@@ -2150,44 +2665,51 @@ async function startApplication(): Promise<void> {
         res.json({
           success: true,
           message: `Added ${addresses.length} address(es) to blacklist`,
-          blacklist
+          blacklist,
         });
       } catch (error: any) {
         logger.error('Failed to add to address blacklist:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
 
-    app.delete('/api/admin/address-blacklist', requireAuth, async (req, res) => {
-      try {
-        const { address } = req.body;
-        
-        if (!address || typeof address !== 'string') {
-          return res.status(400).json({
+    app.delete(
+      '/api/admin/address-blacklist',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const { address } = req.body;
+
+          if (!address || typeof address !== 'string') {
+            return res.status(400).json({
+              success: false,
+              error: 'address must be a string',
+            });
+          }
+
+          await databaseService.removeFromAddressBlacklist(address);
+          const blacklist = await databaseService.getAddressBlacklist();
+
+          res.json({
+            success: true,
+            message: `Removed "${address}" from blacklist`,
+            blacklist,
+          });
+        } catch (error: any) {
+          logger.error(
+            'Failed to remove from address blacklist:',
+            error.message
+          );
+          res.status(500).json({
             success: false,
-            error: 'address must be a string'
+            error: error.message,
           });
         }
-
-        await databaseService.removeFromAddressBlacklist(address);
-        const blacklist = await databaseService.getAddressBlacklist();
-        
-        res.json({
-          success: true,
-          message: `Removed "${address}" from blacklist`,
-          blacklist
-        });
-      } catch (error: any) {
-        logger.error('Failed to remove from address blacklist:', error.message);
-        res.status(500).json({
-          success: false,
-          error: error.message
-        });
       }
-    });
+    );
 
     // Twitter API endpoints
     app.get('/api/twitter/test', requireAuth, async (req, res) => {
@@ -2197,7 +2719,7 @@ async function startApplication(): Promise<void> {
           return res.status(400).json({
             success: false,
             error: 'Twitter API configuration incomplete',
-            missingFields: configValidation.missingFields
+            missingFields: configValidation.missingFields,
           });
         }
 
@@ -2205,12 +2727,12 @@ async function startApplication(): Promise<void> {
         res.json({
           success: result.success,
           data: result.user,
-          error: result.error
+          error: result.error,
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -2222,23 +2744,23 @@ async function startApplication(): Promise<void> {
           return res.status(400).json({
             success: false,
             error: 'Twitter API configuration incomplete',
-            missingFields: configValidation.missingFields
+            missingFields: configValidation.missingFields,
           });
         }
 
         const testMessage = `🤖 ENS Market Bot Test Tweet - ${new Date().toISOString()}`;
         const result = await twitterService.postTweet(testMessage);
-        
+
         res.json({
           success: result.success,
           tweetId: result.tweetId,
           error: result.error,
-          message: testMessage
+          message: testMessage,
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -2254,13 +2776,13 @@ async function startApplication(): Promise<void> {
             hasApiKey: !!config.twitter.apiKey,
             hasApiSecret: !!config.twitter.apiSecret,
             hasAccessToken: !!config.twitter.accessToken,
-            hasAccessTokenSecret: !!config.twitter.accessTokenSecret
-          }
+            hasAccessTokenSecret: !!config.twitter.accessTokenSecret,
+          },
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -2270,12 +2792,12 @@ async function startApplication(): Promise<void> {
         const rateLimitInfo = await rateLimitService.getDetailedRateLimitInfo();
         res.json({
           success: true,
-          data: rateLimitInfo
+          data: rateLimitInfo,
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -2287,7 +2809,7 @@ async function startApplication(): Promise<void> {
           return res.status(400).json({
             success: false,
             error: 'Twitter API configuration incomplete',
-            missingFields: configValidation.missingFields
+            missingFields: configValidation.missingFields,
           });
         }
 
@@ -2299,52 +2821,66 @@ async function startApplication(): Promise<void> {
         if (unpostedSales.length === 0) {
           return res.status(404).json({
             success: false,
-            error: 'No unposted sales available to tweet'
+            error: 'No unposted sales available to tweet',
           });
         }
 
         const sale = unpostedSales[0];
 
         // Check address blacklist (buyer or seller)
-        if (sale.buyerAddress && await databaseService.isAddressBlacklisted(sale.buyerAddress)) {
-          const truncated = sale.buyerAddress.slice(0, 6) + '...' + sale.buyerAddress.slice(-4);
+        if (
+          sale.buyerAddress &&
+          (await databaseService.isAddressBlacklisted(sale.buyerAddress))
+        ) {
+          const truncated =
+            sale.buyerAddress.slice(0, 6) + '...' + sale.buyerAddress.slice(-4);
           return res.status(403).json({
             success: false,
-            error: `Buyer address ${truncated} is on the address blacklist`
+            error: `Buyer address ${truncated} is on the address blacklist`,
           });
         }
-        if (sale.sellerAddress && await databaseService.isAddressBlacklisted(sale.sellerAddress)) {
-          const truncated = sale.sellerAddress.slice(0, 6) + '...' + sale.sellerAddress.slice(-4);
+        if (
+          sale.sellerAddress &&
+          (await databaseService.isAddressBlacklisted(sale.sellerAddress))
+        ) {
+          const truncated =
+            sale.sellerAddress.slice(0, 6) +
+            '...' +
+            sale.sellerAddress.slice(-4);
           return res.status(403).json({
             success: false,
-            error: `Seller address ${truncated} is on the address blacklist`
+            error: `Seller address ${truncated} is on the address blacklist`,
           });
         }
 
         // Format the tweet with name resolution
         const formattedTweet = await newTweetFormatter.generateTweet(sale);
-        
+
         if (!formattedTweet.isValid) {
           return res.status(400).json({
             success: false,
             error: 'Unable to format tweet properly',
-            details: formattedTweet
+            details: formattedTweet,
           });
         }
 
         // Post to Twitter
         const tweetResult = await twitterService.postTweet(formattedTweet.text);
-        
+
         if (tweetResult.success && tweetResult.tweetId) {
           // Record successful post in rate limiter
-          await rateLimitService.recordTweetPost(tweetResult.tweetId, tweetResult.postedText || formattedTweet.text, sale.id);
-          
+          await rateLimitService.recordTweetPost(
+            tweetResult.tweetId,
+            tweetResult.postedText || formattedTweet.text,
+            sale.id
+          );
+
           // Mark sale as posted in database
           await databaseService.markAsPosted(sale.id!, tweetResult.tweetId);
-          
+
           // Get updated rate limit status
           const rateLimitStatus = await rateLimitService.canPostTweet();
-          
+
           res.json({
             success: true,
             data: {
@@ -2352,193 +2888,219 @@ async function startApplication(): Promise<void> {
               tweetContent: tweetResult.postedText || formattedTweet.text,
               characterCount: formattedTweet.characterCount,
               saleId: sale.id,
-              rateLimitStatus
-            }
+              rateLimitStatus,
+            },
           });
         } else {
           // Record failed post
           await rateLimitService.recordFailedTweetPost(
-            formattedTweet.text, 
+            formattedTweet.text,
             tweetResult.error || 'Unknown error',
             sale.id
           );
-          
+
           res.status(500).json({
             success: false,
             error: 'Failed to post tweet',
             twitterError: tweetResult.error,
-            tweetContent: formattedTweet.text
+            tweetContent: formattedTweet.text,
           });
         }
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
 
-    app.get('/api/twitter/preview-tweet/:saleId', requireAuth, async (req, res) => {
-      try {
-        const saleId = parseInt(req.params.saleId);
-        if (isNaN(saleId)) {
-          return res.status(400).json({
-            success: false,
-            error: 'Invalid sale ID'
-          });
-        }
-
-        // Get the sale from database
-        const unpostedSales = await databaseService.getRecentSales(500);
-        const sale = unpostedSales.find(s => s.id === saleId);
-        
-        if (!sale) {
-          return res.status(404).json({
-            success: false,
-            error: 'Sale not found'
-          });
-        }
-
-        // Generate tweet previews with name resolution
-        const previews = await newTweetFormatter.previewTweet(sale);
-        
-        res.json({
-          success: true,
-          data: {
-            sale: {
-              id: sale.id,
-              transactionHash: sale.transactionHash,
-              contractAddress: sale.contractAddress,
-              tokenId: sale.tokenId,
-              priceAmount: sale.priceAmount,
-              priceUsd: sale.priceUsd,
-              currencySymbol: sale.currencySymbol || 'ETH',
-              marketplace: sale.marketplace
-            },
-            previews
+    app.get(
+      '/api/twitter/preview-tweet/:saleId',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const saleId = parseInt(req.params.saleId);
+          if (isNaN(saleId)) {
+            return res.status(400).json({
+              success: false,
+              error: 'Invalid sale ID',
+            });
           }
-        });
-      } catch (error: any) {
-        res.status(500).json({
-          success: false,
-          error: error.message
-        });
-      }
-    });
 
-    app.post('/api/twitter/post-sale/:saleId', requireAuth, async (req, res) => {
-      try {
-        const configValidation = twitterService.validateConfig();
-        if (!configValidation.valid) {
-          return res.status(400).json({
-            success: false,
-            error: 'Twitter API configuration incomplete',
-            missingFields: configValidation.missingFields
-          });
-        }
+          // Get the sale from database
+          const unpostedSales = await databaseService.getRecentSales(500);
+          const sale = unpostedSales.find((s) => s.id === saleId);
 
-        const saleId = parseInt(req.params.saleId);
-        if (isNaN(saleId)) {
-          return res.status(400).json({
-            success: false,
-            error: 'Invalid sale ID'
-          });
-        }
+          if (!sale) {
+            return res.status(404).json({
+              success: false,
+              error: 'Sale not found',
+            });
+          }
 
-        // Get the sale from database
-        const unpostedSales = await databaseService.getRecentSales(500);
-        const sale = unpostedSales.find(s => s.id === saleId);
-        
-        if (!sale) {
-          return res.status(404).json({
-            success: false,
-            error: 'Sale not found'
-          });
-        }
+          // Generate tweet previews with name resolution
+          const previews = await newTweetFormatter.previewTweet(sale);
 
-        // Comment out for testing - allow reposting already posted sales
-        // if (sale.posted) {
-        //   return res.status(400).json({
-        //     success: false,
-        //     error: 'Sale has already been posted to Twitter'
-        //   });
-        // }
-
-        // Check address blacklist (buyer or seller)
-        if (sale.buyerAddress && await databaseService.isAddressBlacklisted(sale.buyerAddress)) {
-          const truncated = sale.buyerAddress.slice(0, 6) + '...' + sale.buyerAddress.slice(-4);
-          return res.status(403).json({
-            success: false,
-            error: `Buyer address ${truncated} is on the address blacklist`
-          });
-        }
-        if (sale.sellerAddress && await databaseService.isAddressBlacklisted(sale.sellerAddress)) {
-          const truncated = sale.sellerAddress.slice(0, 6) + '...' + sale.sellerAddress.slice(-4);
-          return res.status(403).json({
-            success: false,
-            error: `Seller address ${truncated} is on the address blacklist`
-          });
-        }
-
-        // Check rate limit first
-        await rateLimitService.validateTweetPost();
-
-        // Format the tweet with name resolution
-        const formattedTweet = await newTweetFormatter.generateTweet(sale);
-        
-        if (!formattedTweet.isValid) {
-          return res.status(400).json({
-            success: false,
-            error: 'Unable to format tweet properly',
-            details: formattedTweet
-          });
-        }
-
-        // Post to Twitter
-        const tweetResult = await twitterService.postTweet(formattedTweet.text);
-        
-        if (tweetResult.success && tweetResult.tweetId) {
-          // Record successful post in rate limiter
-          await rateLimitService.recordTweetPost(tweetResult.tweetId, tweetResult.postedText || formattedTweet.text, saleId);
-          
-          // Mark as posted in database
-          await databaseService.markAsPosted(saleId, tweetResult.tweetId);
-          
-          // Get updated rate limit status
-          const rateLimitStatus = await rateLimitService.canPostTweet();
-          
           res.json({
             success: true,
             data: {
-              tweetId: tweetResult.tweetId,
-              tweetContent: formattedTweet.text,
-              characterCount: formattedTweet.characterCount,
-              saleId: saleId,
-              rateLimitStatus
-            }
+              sale: {
+                id: sale.id,
+                transactionHash: sale.transactionHash,
+                contractAddress: sale.contractAddress,
+                tokenId: sale.tokenId,
+                priceAmount: sale.priceAmount,
+                priceUsd: sale.priceUsd,
+                currencySymbol: sale.currencySymbol || 'ETH',
+                marketplace: sale.marketplace,
+              },
+              previews,
+            },
           });
-        } else {
-          // Record failed post
-          await rateLimitService.recordFailedTweetPost(
-            formattedTweet.text, 
-            tweetResult.error || 'Unknown error',
-            saleId
-          );
-          
+        } catch (error: any) {
           res.status(500).json({
             success: false,
-            error: 'Failed to post tweet',
-            twitterError: tweetResult.error,
-            tweetContent: formattedTweet.text
+            error: error.message,
           });
         }
-      } catch (error: any) {
-        res.status(500).json({
-          success: false,
-          error: error.message
-        });
       }
-    });
+    );
+
+    app.post(
+      '/api/twitter/post-sale/:saleId',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const configValidation = twitterService.validateConfig();
+          if (!configValidation.valid) {
+            return res.status(400).json({
+              success: false,
+              error: 'Twitter API configuration incomplete',
+              missingFields: configValidation.missingFields,
+            });
+          }
+
+          const saleId = parseInt(req.params.saleId);
+          if (isNaN(saleId)) {
+            return res.status(400).json({
+              success: false,
+              error: 'Invalid sale ID',
+            });
+          }
+
+          // Get the sale from database
+          const unpostedSales = await databaseService.getRecentSales(500);
+          const sale = unpostedSales.find((s) => s.id === saleId);
+
+          if (!sale) {
+            return res.status(404).json({
+              success: false,
+              error: 'Sale not found',
+            });
+          }
+
+          // Comment out for testing - allow reposting already posted sales
+          // if (sale.posted) {
+          //   return res.status(400).json({
+          //     success: false,
+          //     error: 'Sale has already been posted to Twitter'
+          //   });
+          // }
+
+          // Check address blacklist (buyer or seller)
+          if (
+            sale.buyerAddress &&
+            (await databaseService.isAddressBlacklisted(sale.buyerAddress))
+          ) {
+            const truncated =
+              sale.buyerAddress.slice(0, 6) +
+              '...' +
+              sale.buyerAddress.slice(-4);
+            return res.status(403).json({
+              success: false,
+              error: `Buyer address ${truncated} is on the address blacklist`,
+            });
+          }
+          if (
+            sale.sellerAddress &&
+            (await databaseService.isAddressBlacklisted(sale.sellerAddress))
+          ) {
+            const truncated =
+              sale.sellerAddress.slice(0, 6) +
+              '...' +
+              sale.sellerAddress.slice(-4);
+            return res.status(403).json({
+              success: false,
+              error: `Seller address ${truncated} is on the address blacklist`,
+            });
+          }
+
+          // Check rate limit first
+          await rateLimitService.validateTweetPost();
+
+          // Format the tweet with name resolution
+          const formattedTweet = await newTweetFormatter.generateTweet(sale);
+
+          if (!formattedTweet.isValid) {
+            return res.status(400).json({
+              success: false,
+              error: 'Unable to format tweet properly',
+              details: formattedTweet,
+            });
+          }
+
+          // Post to Twitter
+          const tweetResult = await twitterService.postTweet(
+            formattedTweet.text
+          );
+
+          if (tweetResult.success && tweetResult.tweetId) {
+            // Record successful post in rate limiter
+            await rateLimitService.recordTweetPost(
+              tweetResult.tweetId,
+              tweetResult.postedText || formattedTweet.text,
+              saleId
+            );
+
+            // Mark as posted in database
+            await databaseService.markAsPosted(saleId, tweetResult.tweetId);
+
+            // Get updated rate limit status
+            const rateLimitStatus = await rateLimitService.canPostTweet();
+
+            res.json({
+              success: true,
+              data: {
+                tweetId: tweetResult.tweetId,
+                tweetContent: formattedTweet.text,
+                characterCount: formattedTweet.characterCount,
+                saleId: saleId,
+                rateLimitStatus,
+              },
+            });
+          } else {
+            // Record failed post
+            await rateLimitService.recordFailedTweetPost(
+              formattedTweet.text,
+              tweetResult.error || 'Unknown error',
+              saleId
+            );
+
+            res.status(500).json({
+              success: false,
+              error: 'Failed to post tweet',
+              twitterError: tweetResult.error,
+              tweetContent: formattedTweet.text,
+            });
+          }
+        } catch (error: any) {
+          res.status(500).json({
+            success: false,
+            error: error.message,
+          });
+        }
+      }
+    );
 
     // New Tweet Generation API endpoints
     app.get('/api/tweet/generate/:saleId', requireAuth, async (req, res) => {
@@ -2547,24 +3109,24 @@ async function startApplication(): Promise<void> {
         if (isNaN(saleId)) {
           return res.status(400).json({
             success: false,
-            error: 'Invalid sale ID'
+            error: 'Invalid sale ID',
           });
         }
 
         // Get the sale from database
         const unpostedSales = await databaseService.getRecentSales(500);
-        const sale = unpostedSales.find(s => s.id === saleId);
-        
+        const sale = unpostedSales.find((s) => s.id === saleId);
+
         if (!sale) {
           return res.status(404).json({
             success: false,
-            error: 'Sale not found'
+            error: 'Sale not found',
           });
         }
 
         // Generate new format tweet with preview
         const preview = await newTweetFormatter.previewTweet(sale);
-        
+
         res.json({
           success: true,
           data: {
@@ -2576,19 +3138,19 @@ async function startApplication(): Promise<void> {
               priceUsd: sale.priceUsd,
               currencySymbol: sale.currencySymbol || 'ETH',
               buyerAddress: sale.buyerAddress,
-              sellerAddress: sale.sellerAddress
+              sellerAddress: sale.sellerAddress,
             },
             tweet: preview.tweet,
             validation: preview.validation,
             breakdown: preview.breakdown,
             imageUrl: preview.tweet.imageUrl,
-            hasImage: !!preview.tweet.imageBuffer
-          }
+            hasImage: !!preview.tweet.imageBuffer,
+          },
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -2600,7 +3162,7 @@ async function startApplication(): Promise<void> {
           return res.status(400).json({
             success: false,
             error: 'Twitter API configuration incomplete',
-            missingFields: configValidation.missingFields
+            missingFields: configValidation.missingFields,
           });
         }
 
@@ -2608,18 +3170,18 @@ async function startApplication(): Promise<void> {
         if (isNaN(saleId)) {
           return res.status(400).json({
             success: false,
-            error: 'Invalid sale ID'
+            error: 'Invalid sale ID',
           });
         }
 
         // Get the sale from database
         const unpostedSales = await databaseService.getRecentSales(500);
-        const sale = unpostedSales.find(s => s.id === saleId);
-        
+        const sale = unpostedSales.find((s) => s.id === saleId);
+
         if (!sale) {
           return res.status(404).json({
             success: false,
-            error: 'Sale not found'
+            error: 'Sale not found',
           });
         }
 
@@ -2632,18 +3194,28 @@ async function startApplication(): Promise<void> {
         // }
 
         // Check address blacklist (buyer or seller)
-        if (sale.buyerAddress && await databaseService.isAddressBlacklisted(sale.buyerAddress)) {
-          const truncated = sale.buyerAddress.slice(0, 6) + '...' + sale.buyerAddress.slice(-4);
+        if (
+          sale.buyerAddress &&
+          (await databaseService.isAddressBlacklisted(sale.buyerAddress))
+        ) {
+          const truncated =
+            sale.buyerAddress.slice(0, 6) + '...' + sale.buyerAddress.slice(-4);
           return res.status(403).json({
             success: false,
-            error: `Buyer address ${truncated} is on the address blacklist`
+            error: `Buyer address ${truncated} is on the address blacklist`,
           });
         }
-        if (sale.sellerAddress && await databaseService.isAddressBlacklisted(sale.sellerAddress)) {
-          const truncated = sale.sellerAddress.slice(0, 6) + '...' + sale.sellerAddress.slice(-4);
+        if (
+          sale.sellerAddress &&
+          (await databaseService.isAddressBlacklisted(sale.sellerAddress))
+        ) {
+          const truncated =
+            sale.sellerAddress.slice(0, 6) +
+            '...' +
+            sale.sellerAddress.slice(-4);
           return res.status(403).json({
             success: false,
-            error: `Seller address ${truncated} is on the address blacklist`
+            error: `Seller address ${truncated} is on the address blacklist`,
           });
         }
 
@@ -2652,28 +3224,35 @@ async function startApplication(): Promise<void> {
 
         // Generate new format tweet
         const generatedTweet = await newTweetFormatter.generateTweet(sale);
-        
+
         if (!generatedTweet.isValid) {
           return res.status(400).json({
             success: false,
             error: 'Unable to generate valid tweet',
-            details: generatedTweet
+            details: generatedTweet,
           });
         }
 
         // Post to Twitter with image
-        const tweetResult = await twitterService.postTweet(generatedTweet.text, generatedTweet.imageBuffer);
-        
+        const tweetResult = await twitterService.postTweet(
+          generatedTweet.text,
+          generatedTweet.imageBuffer
+        );
+
         if (tweetResult.success && tweetResult.tweetId) {
           // Record successful post in rate limiter
-          await rateLimitService.recordTweetPost(tweetResult.tweetId, tweetResult.postedText || generatedTweet.text, saleId);
-          
+          await rateLimitService.recordTweetPost(
+            tweetResult.tweetId,
+            tweetResult.postedText || generatedTweet.text,
+            saleId
+          );
+
           // Mark as posted in database
           await databaseService.markAsPosted(saleId, tweetResult.tweetId);
-          
+
           // Get updated rate limit status
           const rateLimitStatus = await rateLimitService.canPostTweet();
-          
+
           res.json({
             success: true,
             data: {
@@ -2682,181 +3261,206 @@ async function startApplication(): Promise<void> {
               characterCount: generatedTweet.characterCount,
               saleId: saleId,
               rateLimitStatus,
-              hasImage: !!generatedTweet.imageBuffer
-            }
+              hasImage: !!generatedTweet.imageBuffer,
+            },
           });
         } else {
           // Record failed post
           await rateLimitService.recordFailedTweetPost(
-            generatedTweet.text, 
+            generatedTweet.text,
             tweetResult.error || 'Unknown error',
             saleId
           );
-          
+
           res.status(500).json({
             success: false,
             error: 'Failed to post tweet',
             twitterError: tweetResult.error,
-            tweetContent: generatedTweet.text
+            tweetContent: generatedTweet.text,
           });
         }
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
 
     // Registration Tweet Generation API endpoints
-    app.get('/api/registration/tweet/generate/:registrationId', requireAuth, async (req, res) => {
-      try {
-        const registrationId = parseInt(req.params.registrationId);
-        if (isNaN(registrationId)) {
-          return res.status(400).json({
-            success: false,
-            error: 'Invalid registration ID'
-          });
-        }
-
-        // Get the registration from database
-        const unpostedRegistrations = await databaseService.getRecentRegistrations(500);
-        const registration = unpostedRegistrations.find(r => r.id === registrationId);
-        
-        if (!registration) {
-          return res.status(404).json({
-            success: false,
-            error: 'Registration not found'
-          });
-        }
-
-        // Generate registration tweet with preview
-        const preview = await newTweetFormatter.previewRegistrationTweet(registration);
-        
-        res.json({
-          success: true,
-          data: {
-            registration: {
-              id: registration.id,
-              transactionHash: registration.transactionHash,
-              ensName: registration.ensName,
-              fullName: registration.fullName,
-              costEth: registration.costEth,
-              costUsd: registration.costUsd,
-              ownerAddress: registration.ownerAddress
-            },
-            tweet: preview.tweet,
-            validation: preview.validation,
-            breakdown: preview.breakdown,
-            imageUrl: preview.tweet.imageUrl,
-            hasImage: !!preview.tweet.imageBuffer
+    app.get(
+      '/api/registration/tweet/generate/:registrationId',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const registrationId = parseInt(req.params.registrationId);
+          if (isNaN(registrationId)) {
+            return res.status(400).json({
+              success: false,
+              error: 'Invalid registration ID',
+            });
           }
-        });
-      } catch (error: any) {
-        res.status(500).json({
-          success: false,
-          error: error.message
-        });
-      }
-    });
 
-    app.post('/api/registration/tweet/send/:registrationId', requireAuth, async (req, res) => {
-      try {
-        const configValidation = twitterService.validateConfig();
-        if (!configValidation.valid) {
-          return res.status(400).json({
-            success: false,
-            error: 'Twitter API configuration incomplete',
-            missingFields: configValidation.missingFields
-          });
-        }
+          // Get the registration from database
+          const unpostedRegistrations =
+            await databaseService.getRecentRegistrations(500);
+          const registration = unpostedRegistrations.find(
+            (r) => r.id === registrationId
+          );
 
-        const registrationId = parseInt(req.params.registrationId);
-        if (isNaN(registrationId)) {
-          return res.status(400).json({
-            success: false,
-            error: 'Invalid registration ID'
-          });
-        }
+          if (!registration) {
+            return res.status(404).json({
+              success: false,
+              error: 'Registration not found',
+            });
+          }
 
-        // Get the registration from database
-        const unpostedRegistrations = await databaseService.getRecentRegistrations(500);
-        const registration = unpostedRegistrations.find(r => r.id === registrationId);
-        
-        if (!registration) {
-          return res.status(404).json({
-            success: false,
-            error: 'Registration not found'
-          });
-        }
+          // Generate registration tweet with preview
+          const preview =
+            await newTweetFormatter.previewRegistrationTweet(registration);
 
-        // Comment out for testing - allow reposting already posted registrations
-        // if (registration.posted) {
-        //   return res.status(400).json({
-        //     success: false,
-        //     error: 'Registration has already been posted to Twitter'
-        //   });
-        // }
-
-        // Check rate limit first
-        await rateLimitService.validateTweetPost();
-
-        // Generate registration tweet
-        const generatedTweet = await newTweetFormatter.generateRegistrationTweet(registration);
-        
-        if (!generatedTweet.isValid) {
-          return res.status(400).json({
-            success: false,
-            error: 'Unable to generate valid registration tweet',
-            details: generatedTweet
-          });
-        }
-
-        // Post to Twitter with image
-        const tweetResult = await twitterService.postTweet(generatedTweet.text, generatedTweet.imageBuffer);
-        
-        if (tweetResult.success && tweetResult.tweetId) {
-          // Record successful post in rate limiter
-          await rateLimitService.recordTweetPost(tweetResult.tweetId, tweetResult.postedText || generatedTweet.text);
-          
-          // Mark registration as posted in database
-          await databaseService.markRegistrationAsPosted(registrationId, tweetResult.tweetId);
-          
-          // Get updated rate limit status
-          const rateLimitStatus = await rateLimitService.canPostTweet();
-          
           res.json({
             success: true,
             data: {
-              tweetId: tweetResult.tweetId,
-              tweetContent: tweetResult.postedText || generatedTweet.text,
-              characterCount: generatedTweet.characterCount,
-              registrationId: registrationId,
-              rateLimitStatus,
-              hasImage: !!generatedTweet.imageBuffer
-            }
+              registration: {
+                id: registration.id,
+                transactionHash: registration.transactionHash,
+                ensName: registration.ensName,
+                fullName: registration.fullName,
+                costEth: registration.costEth,
+                costUsd: registration.costUsd,
+                ownerAddress: registration.ownerAddress,
+              },
+              tweet: preview.tweet,
+              validation: preview.validation,
+              breakdown: preview.breakdown,
+              imageUrl: preview.tweet.imageUrl,
+              hasImage: !!preview.tweet.imageBuffer,
+            },
           });
-        } else {
-          // Record failed post
-          await rateLimitService.recordFailedTweetPost(
-            generatedTweet.text, 
-            tweetResult.error || 'Unknown error'
-          );
-          
+        } catch (error: any) {
           res.status(500).json({
             success: false,
-            error: 'Failed to post registration tweet',
-            twitterError: tweetResult.error,
-            tweetContent: generatedTweet.text
+            error: error.message,
           });
         }
-      } catch (error: any) {
-        res.status(500).json({
-          success: false,
-          error: error.message
-        });
       }
-    });
+    );
+
+    app.post(
+      '/api/registration/tweet/send/:registrationId',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const configValidation = twitterService.validateConfig();
+          if (!configValidation.valid) {
+            return res.status(400).json({
+              success: false,
+              error: 'Twitter API configuration incomplete',
+              missingFields: configValidation.missingFields,
+            });
+          }
+
+          const registrationId = parseInt(req.params.registrationId);
+          if (isNaN(registrationId)) {
+            return res.status(400).json({
+              success: false,
+              error: 'Invalid registration ID',
+            });
+          }
+
+          // Get the registration from database
+          const unpostedRegistrations =
+            await databaseService.getRecentRegistrations(500);
+          const registration = unpostedRegistrations.find(
+            (r) => r.id === registrationId
+          );
+
+          if (!registration) {
+            return res.status(404).json({
+              success: false,
+              error: 'Registration not found',
+            });
+          }
+
+          // Comment out for testing - allow reposting already posted registrations
+          // if (registration.posted) {
+          //   return res.status(400).json({
+          //     success: false,
+          //     error: 'Registration has already been posted to Twitter'
+          //   });
+          // }
+
+          // Check rate limit first
+          await rateLimitService.validateTweetPost();
+
+          // Generate registration tweet
+          const generatedTweet =
+            await newTweetFormatter.generateRegistrationTweet(registration);
+
+          if (!generatedTweet.isValid) {
+            return res.status(400).json({
+              success: false,
+              error: 'Unable to generate valid registration tweet',
+              details: generatedTweet,
+            });
+          }
+
+          // Post to Twitter with image
+          const tweetResult = await twitterService.postTweet(
+            generatedTweet.text,
+            generatedTweet.imageBuffer
+          );
+
+          if (tweetResult.success && tweetResult.tweetId) {
+            // Record successful post in rate limiter
+            await rateLimitService.recordTweetPost(
+              tweetResult.tweetId,
+              tweetResult.postedText || generatedTweet.text
+            );
+
+            // Mark registration as posted in database
+            await databaseService.markRegistrationAsPosted(
+              registrationId,
+              tweetResult.tweetId
+            );
+
+            // Get updated rate limit status
+            const rateLimitStatus = await rateLimitService.canPostTweet();
+
+            res.json({
+              success: true,
+              data: {
+                tweetId: tweetResult.tweetId,
+                tweetContent: tweetResult.postedText || generatedTweet.text,
+                characterCount: generatedTweet.characterCount,
+                registrationId: registrationId,
+                rateLimitStatus,
+                hasImage: !!generatedTweet.imageBuffer,
+              },
+            });
+          } else {
+            // Record failed post
+            await rateLimitService.recordFailedTweetPost(
+              generatedTweet.text,
+              tweetResult.error || 'Unknown error'
+            );
+
+            res.status(500).json({
+              success: false,
+              error: 'Failed to post registration tweet',
+              twitterError: tweetResult.error,
+              tweetContent: generatedTweet.text,
+            });
+          }
+        } catch (error: any) {
+          res.status(500).json({
+            success: false,
+            error: error.message,
+          });
+        }
+      }
+    );
 
     // Bid Tweet Generation API endpoints
     app.get('/api/bid/tweet/generate/:bidId', requireAuth, async (req, res) => {
@@ -2865,37 +3469,37 @@ async function startApplication(): Promise<void> {
         if (isNaN(bidId)) {
           return res.status(400).json({
             success: false,
-            error: 'Invalid bid ID'
+            error: 'Invalid bid ID',
           });
         }
 
         // Get the bid from database
         const unpostedBids = await databaseService.getRecentBids(500);
-        const bid = unpostedBids.find(b => b.id === bidId);
-        
+        const bid = unpostedBids.find((b) => b.id === bidId);
+
         if (!bid) {
           return res.status(404).json({
             success: false,
-            error: 'Bid not found or already posted'
+            error: 'Bid not found or already posted',
           });
         }
 
         // Generate preview without posting
         const preview = await newTweetFormatter.previewBidTweet(bid);
-        
+
         res.json({
           success: true,
           data: {
             tweet: preview.tweet,
             breakdown: preview.breakdown,
             imageUrl: preview.tweet.imageUrl,
-            hasImage: !!preview.tweet.imageBuffer
-          }
+            hasImage: !!preview.tweet.imageBuffer,
+          },
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -2906,27 +3510,31 @@ async function startApplication(): Promise<void> {
         if (isNaN(bidId)) {
           return res.status(400).json({
             success: false,
-            error: 'Invalid bid ID'
+            error: 'Invalid bid ID',
           });
         }
 
         // Get the bid from database
         const unpostedBids = await databaseService.getRecentBids(500);
-        const bid = unpostedBids.find(b => b.id === bidId);
-        
+        const bid = unpostedBids.find((b) => b.id === bidId);
+
         if (!bid) {
           return res.status(404).json({
             success: false,
-            error: 'Bid not found or already posted'
+            error: 'Bid not found or already posted',
           });
         }
 
         // Check address blacklist (bidder/maker)
-        if (bid.makerAddress && await databaseService.isAddressBlacklisted(bid.makerAddress)) {
-          const truncated = bid.makerAddress.slice(0, 6) + '...' + bid.makerAddress.slice(-4);
+        if (
+          bid.makerAddress &&
+          (await databaseService.isAddressBlacklisted(bid.makerAddress))
+        ) {
+          const truncated =
+            bid.makerAddress.slice(0, 6) + '...' + bid.makerAddress.slice(-4);
           return res.status(403).json({
             success: false,
-            error: `Bidder address ${truncated} is on the address blacklist`
+            error: `Bidder address ${truncated} is on the address blacklist`,
           });
         }
 
@@ -2935,40 +3543,46 @@ async function startApplication(): Promise<void> {
 
         // Generate bid tweet
         const generatedTweet = await newTweetFormatter.generateBidTweet(bid);
-        
+
         if (!generatedTweet.isValid) {
           return res.status(400).json({
             success: false,
             error: 'Unable to generate valid bid tweet',
-            details: generatedTweet
+            details: generatedTweet,
           });
         }
 
         // Post to Twitter with image
-        const tweetResult = await twitterService.postTweet(generatedTweet.text, generatedTweet.imageBuffer);
-        
+        const tweetResult = await twitterService.postTweet(
+          generatedTweet.text,
+          generatedTweet.imageBuffer
+        );
+
         if (tweetResult.success && tweetResult.tweetId) {
           // Record successful post in rate limiter
-          await rateLimitService.recordTweetPost(tweetResult.tweetId, tweetResult.postedText || generatedTweet.text);
-          
+          await rateLimitService.recordTweetPost(
+            tweetResult.tweetId,
+            tweetResult.postedText || generatedTweet.text
+          );
+
           // Mark bid as posted in database
           await databaseService.markBidAsPosted(bidId, tweetResult.tweetId);
-          
+
           res.json({
             success: true,
             tweetId: tweetResult.tweetId,
-            message: `Bid tweet posted successfully: ${tweetResult.tweetId}`
+            message: `Bid tweet posted successfully: ${tweetResult.tweetId}`,
           });
         } else {
           res.status(500).json({
             success: false,
-            error: tweetResult.error || 'Failed to post bid tweet'
+            error: tweetResult.error || 'Failed to post bid tweet',
           });
         }
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -2979,138 +3593,156 @@ async function startApplication(): Promise<void> {
     // The dashboard fetches all rows for a given tx_hash before generating/posting.
     // ────────────────────────────────────────────────────────────────────────
 
-    app.get('/api/renewal/tweet/generate/:txHash', requireAuth, async (req, res) => {
-      try {
-        const txHash = req.params.txHash;
-        if (!txHash || !txHash.startsWith('0x')) {
-          return res.status(400).json({
-            success: false,
-            error: 'Invalid transaction hash (must start with 0x)'
-          });
-        }
-
-        const renewals = await databaseService.getRenewalsByTxHash(txHash);
-        if (renewals.length === 0) {
-          return res.status(404).json({
-            success: false,
-            error: `No renewal rows found for tx ${txHash.slice(0, 12)}…`
-          });
-        }
-
-        const preview = await newTweetFormatter.previewRenewalTweet(renewals);
-        const sample = renewals[0];
-
-        res.json({
-          success: true,
-          data: {
-            renewal: {
-              txHash,
-              renewerAddress: sample.renewerAddress,
-              blockNumber: sample.blockNumber,
-              blockTimestamp: sample.blockTimestamp,
-              nameCount: renewals.length,
-              posted: sample.posted,
-              tweetId: sample.tweetId || null
-            },
-            tweet: preview.tweet,
-            validation: preview.validation,
-            breakdown: preview.breakdown,
-            imageUrl: preview.tweet.imageUrl,
-            hasImage: !!preview.tweet.imageBuffer
+    app.get(
+      '/api/renewal/tweet/generate/:txHash',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const txHash = req.params.txHash;
+          if (!txHash || !txHash.startsWith('0x')) {
+            return res.status(400).json({
+              success: false,
+              error: 'Invalid transaction hash (must start with 0x)',
+            });
           }
-        });
-      } catch (error: any) {
-        res.status(500).json({
-          success: false,
-          error: error.message
-        });
-      }
-    });
 
-    app.post('/api/renewal/tweet/send/:txHash', requireAuth, async (req, res) => {
-      try {
-        const configValidation = twitterService.validateConfig();
-        if (!configValidation.valid) {
-          return res.status(400).json({
-            success: false,
-            error: 'Twitter API configuration incomplete',
-            missingFields: configValidation.missingFields
-          });
-        }
+          const renewals = await databaseService.getRenewalsByTxHash(txHash);
+          if (renewals.length === 0) {
+            return res.status(404).json({
+              success: false,
+              error: `No renewal rows found for tx ${txHash.slice(0, 12)}…`,
+            });
+          }
 
-        const txHash = req.params.txHash;
-        if (!txHash || !txHash.startsWith('0x')) {
-          return res.status(400).json({
-            success: false,
-            error: 'Invalid transaction hash (must start with 0x)'
-          });
-        }
+          const preview = await newTweetFormatter.previewRenewalTweet(renewals);
+          const sample = renewals[0];
 
-        const renewals = await databaseService.getRenewalsByTxHash(txHash);
-        if (renewals.length === 0) {
-          return res.status(404).json({
-            success: false,
-            error: `No renewal rows found for tx ${txHash.slice(0, 12)}…`
-          });
-        }
-
-        // Allow re-posting (matches the registration endpoint behaviour — testing/preview friendly)
-
-        // Rate limit gate
-        await rateLimitService.validateTweetPost();
-
-        // Generate
-        const generatedTweet = await newTweetFormatter.generateRenewalTweet(renewals);
-        if (!generatedTweet.isValid) {
-          return res.status(400).json({
-            success: false,
-            error: 'Unable to generate valid renewal tweet',
-            details: generatedTweet
-          });
-        }
-
-        // Post to Twitter (with image)
-        const tweetResult = await twitterService.postTweet(generatedTweet.text, generatedTweet.imageBuffer);
-
-        if (tweetResult.success && tweetResult.tweetId) {
-          await rateLimitService.recordTweetPost(tweetResult.tweetId, tweetResult.postedText || generatedTweet.text);
-
-          // Mark ALL rows for the tx as posted in a single SQL statement.
-          // The statement-level posted_renewal_tx trigger fires once → one AI reply queued (Phase 6).
-          await databaseService.markRenewalTxAsPosted(txHash, tweetResult.tweetId);
-
-          const rateLimitStatus = await rateLimitService.canPostTweet();
           res.json({
             success: true,
             data: {
-              tweetId: tweetResult.tweetId,
-              tweetContent: tweetResult.postedText || generatedTweet.text,
-              characterCount: generatedTweet.characterCount,
-              txHash,
-              nameCount: renewals.length,
-              rateLimitStatus,
-              hasImage: !!generatedTweet.imageBuffer
-            }
+              renewal: {
+                txHash,
+                renewerAddress: sample.renewerAddress,
+                blockNumber: sample.blockNumber,
+                blockTimestamp: sample.blockTimestamp,
+                nameCount: renewals.length,
+                posted: sample.posted,
+                tweetId: sample.tweetId || null,
+              },
+              tweet: preview.tweet,
+              validation: preview.validation,
+              breakdown: preview.breakdown,
+              imageUrl: preview.tweet.imageUrl,
+              hasImage: !!preview.tweet.imageBuffer,
+            },
           });
-        } else {
-          await rateLimitService.recordFailedTweetPost(
-            generatedTweet.text,
-            tweetResult.error || 'Unknown error'
-          );
+        } catch (error: any) {
           res.status(500).json({
             success: false,
-            error: 'Failed to post renewal tweet',
-            twitterError: tweetResult.error,
-            tweetContent: generatedTweet.text
+            error: error.message,
           });
         }
-      } catch (error: any) {
-        res.status(500).json({
-          success: false,
-          error: error.message
-        });
       }
-    });
+    );
+
+    app.post(
+      '/api/renewal/tweet/send/:txHash',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const configValidation = twitterService.validateConfig();
+          if (!configValidation.valid) {
+            return res.status(400).json({
+              success: false,
+              error: 'Twitter API configuration incomplete',
+              missingFields: configValidation.missingFields,
+            });
+          }
+
+          const txHash = req.params.txHash;
+          if (!txHash || !txHash.startsWith('0x')) {
+            return res.status(400).json({
+              success: false,
+              error: 'Invalid transaction hash (must start with 0x)',
+            });
+          }
+
+          const renewals = await databaseService.getRenewalsByTxHash(txHash);
+          if (renewals.length === 0) {
+            return res.status(404).json({
+              success: false,
+              error: `No renewal rows found for tx ${txHash.slice(0, 12)}…`,
+            });
+          }
+
+          // Allow re-posting (matches the registration endpoint behaviour — testing/preview friendly)
+
+          // Rate limit gate
+          await rateLimitService.validateTweetPost();
+
+          // Generate
+          const generatedTweet =
+            await newTweetFormatter.generateRenewalTweet(renewals);
+          if (!generatedTweet.isValid) {
+            return res.status(400).json({
+              success: false,
+              error: 'Unable to generate valid renewal tweet',
+              details: generatedTweet,
+            });
+          }
+
+          // Post to Twitter (with image)
+          const tweetResult = await twitterService.postTweet(
+            generatedTweet.text,
+            generatedTweet.imageBuffer
+          );
+
+          if (tweetResult.success && tweetResult.tweetId) {
+            await rateLimitService.recordTweetPost(
+              tweetResult.tweetId,
+              tweetResult.postedText || generatedTweet.text
+            );
+
+            // Mark ALL rows for the tx as posted in a single SQL statement.
+            // The statement-level posted_renewal_tx trigger fires once → one AI reply queued (Phase 6).
+            await databaseService.markRenewalTxAsPosted(
+              txHash,
+              tweetResult.tweetId
+            );
+
+            const rateLimitStatus = await rateLimitService.canPostTweet();
+            res.json({
+              success: true,
+              data: {
+                tweetId: tweetResult.tweetId,
+                tweetContent: tweetResult.postedText || generatedTweet.text,
+                characterCount: generatedTweet.characterCount,
+                txHash,
+                nameCount: renewals.length,
+                rateLimitStatus,
+                hasImage: !!generatedTweet.imageBuffer,
+              },
+            });
+          } else {
+            await rateLimitService.recordFailedTweetPost(
+              generatedTweet.text,
+              tweetResult.error || 'Unknown error'
+            );
+            res.status(500).json({
+              success: false,
+              error: 'Failed to post renewal tweet',
+              twitterError: tweetResult.error,
+              tweetContent: generatedTweet.text,
+            });
+          }
+        } catch (error: any) {
+          res.status(500).json({
+            success: false,
+            error: error.message,
+          });
+        }
+      }
+    );
 
     app.get('/api/unposted-bids', requireAuth, async (req, res) => {
       try {
@@ -3119,12 +3751,12 @@ async function startApplication(): Promise<void> {
         res.json({
           success: true,
           data: recentBids,
-          count: recentBids.length
+          count: recentBids.length,
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -3133,174 +3765,222 @@ async function startApplication(): Promise<void> {
     app.get('/api/twitter/history', requireAuth, async (req, res) => {
       try {
         const hoursBack = parseInt(req.query.hours as string) || 24;
-        const tweetHistory = await databaseService.getRecentTweetPosts(hoursBack);
-        
+        const tweetHistory =
+          await databaseService.getRecentTweetPosts(hoursBack);
+
         res.json({
           success: true,
           data: {
             tweets: tweetHistory,
             count: tweetHistory.length,
-            hoursBack: hoursBack
-          }
+            hoursBack: hoursBack,
+          },
         });
       } catch (error: any) {
         logger.error('Failed to fetch tweet history:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
 
     // Image Generation API endpoints
-    app.post('/api/image/generate-custom-sale', requireAuth, async (req, res) => {
-      const { ImageController } = await import('./controllers/imageController');
-      await ImageController.generateCustomImage(req, res);
-    });
-
-    app.post('/api/image/generate-custom-registration', requireAuth, async (req, res) => {
-      try {
-        const { mockData } = req.body;
-        
-        if (!mockData) {
-          res.status(400).json({
-            success: false,
-            error: 'Mock data is required'
-          });
-          return;
-        }
-        
-        // Get database service from app.locals
-        const { databaseService } = req.app.locals;
-        
-        logger.info('Generating custom registration image with provided data');
-        
-        // Convert ImageData to RealImageData format for registration
-        const realImageData = {
-          priceEth: mockData.priceEth,
-          priceUsd: mockData.priceUsd,
-          ensName: mockData.ensName,
-          buyerEns: mockData.buyerEns || 'New Owner',
-          buyerAvatar: mockData.buyerAvatar || '',
-          sellerEns: 'ENS DAO',
-          sellerAvatar: '',
-          transactionHash: '0x0000',
-          saleId: 0,
-          tokenId: ''
-        };
-        
-        const startTime = Date.now();
-        const { PuppeteerImageService } = await import('./services/puppeteerImageService');
-        const imageBuffer = await PuppeteerImageService.generateRegistrationImage(realImageData, databaseService);
-        const endTime = Date.now();
-        
-        // Save image with timestamp
-        const filename = `custom-registration-${Date.now()}.png`;
-        const savedPath = await PuppeteerImageService.saveImageToFile(imageBuffer, filename, databaseService);
-        
-        // Create URL for the generated image
-        const imageUrl = savedPath.startsWith('/api/images/') ? savedPath : `/generated-images/${filename}`;
-        
-        logger.info(`Custom registration image generated successfully: ${filename} (${endTime - startTime}ms)`);
-        
-        res.json({
-          success: true,
-          imageUrl,
-          mockData,
-          generationTime: endTime - startTime,
-          dimensions: '1000x545px',
-          filename
-        });
-        
-      } catch (error) {
-        logger.error('Failed to generate custom registration image:', error);
-        res.status(500).json({
-          success: false,
-          error: error instanceof Error ? error.message : 'Unknown error occurred'
-        });
+    app.post(
+      '/api/image/generate-custom-sale',
+      requireAuth,
+      async (req, res) => {
+        const { ImageController } = await import(
+          './controllers/imageController'
+        );
+        await ImageController.generateCustomImage(req, res);
       }
-    });
+    );
 
-    app.post('/api/image/generate-custom-bid', requireAuth, async (req, res) => {
-      try {
-        const { mockData } = req.body;
-        
-        if (!mockData) {
-          res.status(400).json({
-            success: false,
-            error: 'Mock data is required'
+    app.post(
+      '/api/image/generate-custom-registration',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const { mockData } = req.body;
+
+          if (!mockData) {
+            res.status(400).json({
+              success: false,
+              error: 'Mock data is required',
+            });
+            return;
+          }
+
+          // Get database service from app.locals
+          const { databaseService } = req.app.locals;
+
+          logger.info(
+            'Generating custom registration image with provided data'
+          );
+
+          // Convert ImageData to RealImageData format for registration
+          const realImageData = {
+            priceEth: mockData.priceEth,
+            priceUsd: mockData.priceUsd,
+            ensName: mockData.ensName,
+            buyerEns: mockData.buyerEns || 'New Owner',
+            buyerAvatar: mockData.buyerAvatar || '',
+            sellerEns: 'ENS DAO',
+            sellerAvatar: '',
+            transactionHash: '0x0000',
+            saleId: 0,
+            tokenId: '',
+          };
+
+          const startTime = Date.now();
+          const { PuppeteerImageService } = await import(
+            './services/puppeteerImageService'
+          );
+          const imageBuffer =
+            await PuppeteerImageService.generateRegistrationImage(
+              realImageData,
+              databaseService
+            );
+          const endTime = Date.now();
+
+          // Save image with timestamp
+          const filename = `custom-registration-${Date.now()}.png`;
+          const savedPath = await PuppeteerImageService.saveImageToFile(
+            imageBuffer,
+            filename,
+            databaseService
+          );
+
+          // Create URL for the generated image
+          const imageUrl = savedPath.startsWith('/api/images/')
+            ? savedPath
+            : `/generated-images/${filename}`;
+
+          logger.info(
+            `Custom registration image generated successfully: ${filename} (${endTime - startTime}ms)`
+          );
+
+          res.json({
+            success: true,
+            imageUrl,
+            mockData,
+            generationTime: endTime - startTime,
+            dimensions: '1000x545px',
+            filename,
           });
-          return;
+        } catch (error) {
+          logger.error('Failed to generate custom registration image:', error);
+          res.status(500).json({
+            success: false,
+            error:
+              error instanceof Error ? error.message : 'Unknown error occurred',
+          });
         }
-        
-        // Get database service from app.locals
-        const { databaseService } = req.app.locals;
-        
-        logger.info('Generating custom bid image with provided data');
-        
-        // Use ImageData format directly for bids
-        const startTime = Date.now();
-        const { PuppeteerImageService } = await import('./services/puppeteerImageService');
-        const imageBuffer = await PuppeteerImageService.generateBidImage(mockData, databaseService);
-        const endTime = Date.now();
-        
-        // Save image with timestamp
-        const filename = `custom-bid-${Date.now()}.png`;
-        const savedPath = await PuppeteerImageService.saveImageToFile(imageBuffer, filename, databaseService);
-        
-        // Create URL for the generated image
-        const imageUrl = savedPath.startsWith('/api/images/') ? savedPath : `/generated-images/${filename}`;
-        
-        logger.info(`Custom bid image generated successfully: ${filename} (${endTime - startTime}ms)`);
-        
-        res.json({
-          success: true,
-          imageUrl,
-          mockData,
-          generationTime: endTime - startTime,
-          dimensions: '1000x545px',
-          filename
-        });
-        
-      } catch (error) {
-        logger.error('Failed to generate custom bid image:', error);
-        res.status(500).json({
-          success: false,
-          error: error instanceof Error ? error.message : 'Unknown error occurred'
-        });
       }
-    });
+    );
+
+    app.post(
+      '/api/image/generate-custom-bid',
+      requireAuth,
+      async (req, res) => {
+        try {
+          const { mockData } = req.body;
+
+          if (!mockData) {
+            res.status(400).json({
+              success: false,
+              error: 'Mock data is required',
+            });
+            return;
+          }
+
+          // Get database service from app.locals
+          const { databaseService } = req.app.locals;
+
+          logger.info('Generating custom bid image with provided data');
+
+          // Use ImageData format directly for bids
+          const startTime = Date.now();
+          const { PuppeteerImageService } = await import(
+            './services/puppeteerImageService'
+          );
+          const imageBuffer = await PuppeteerImageService.generateBidImage(
+            mockData,
+            databaseService
+          );
+          const endTime = Date.now();
+
+          // Save image with timestamp
+          const filename = `custom-bid-${Date.now()}.png`;
+          const savedPath = await PuppeteerImageService.saveImageToFile(
+            imageBuffer,
+            filename,
+            databaseService
+          );
+
+          // Create URL for the generated image
+          const imageUrl = savedPath.startsWith('/api/images/')
+            ? savedPath
+            : `/generated-images/${filename}`;
+
+          logger.info(
+            `Custom bid image generated successfully: ${filename} (${endTime - startTime}ms)`
+          );
+
+          res.json({
+            success: true,
+            imageUrl,
+            mockData,
+            generationTime: endTime - startTime,
+            dimensions: '1000x545px',
+            filename,
+          });
+        } catch (error) {
+          logger.error('Failed to generate custom bid image:', error);
+          res.status(500).json({
+            success: false,
+            error:
+              error instanceof Error ? error.message : 'Unknown error occurred',
+          });
+        }
+      }
+    );
 
     // Serve generated images
-    app.use('/generated-images', express.static(path.join(__dirname, '../data')));
+    app.use(
+      '/generated-images',
+      express.static(path.join(__dirname, '../data'))
+    );
 
     app.get('/api/database/sales', requireAuth, async (req, res) => {
       try {
         const page = parseInt(req.query.page as string) || 1;
         const limit = parseInt(req.query.limit as string) || 50;
         const offset = (page - 1) * limit;
-        const search = req.query.search as string || '';
-        const sortBy = req.query.sortBy as string || 'blockNumber';
-        const sortOrder = req.query.sortOrder as string || 'desc';
+        const search = (req.query.search as string) || '';
+        const sortBy = (req.query.sortBy as string) || 'blockNumber';
+        const sortOrder = (req.query.sortOrder as string) || 'desc';
 
         // Get total count first
         const stats = await databaseService.getStats();
-        
+
         // Get all sales for proper pagination and filtering
         const allSales = await databaseService.getRecentSales(stats.totalSales);
-        
+
         // Apply search filter if provided
         let filteredSales = allSales;
         if (search) {
           const searchLower = search.toLowerCase();
-          filteredSales = allSales.filter(sale => 
-            sale.transactionHash.toLowerCase().includes(searchLower) ||
-            sale.contractAddress.toLowerCase().includes(searchLower) ||
-            sale.marketplace.toLowerCase().includes(searchLower) ||
-            sale.buyerAddress.toLowerCase().includes(searchLower) ||
-            sale.sellerAddress.toLowerCase().includes(searchLower) ||
-            sale.tokenId.includes(search) ||
-            sale.priceAmount.includes(search)
+          filteredSales = allSales.filter(
+            (sale) =>
+              sale.transactionHash.toLowerCase().includes(searchLower) ||
+              sale.contractAddress.toLowerCase().includes(searchLower) ||
+              sale.marketplace.toLowerCase().includes(searchLower) ||
+              sale.buyerAddress.toLowerCase().includes(searchLower) ||
+              sale.sellerAddress.toLowerCase().includes(searchLower) ||
+              sale.tokenId.includes(search) ||
+              sale.priceAmount.includes(search)
           );
         }
 
@@ -3308,7 +3988,7 @@ async function startApplication(): Promise<void> {
         filteredSales.sort((a, b) => {
           let aVal: any = a[sortBy as keyof typeof a];
           let bVal: any = b[sortBy as keyof typeof b];
-          
+
           // Handle numeric fields
           if (sortBy === 'blockNumber' || sortBy === 'id') {
             aVal = Number(aVal);
@@ -3317,7 +3997,7 @@ async function startApplication(): Promise<void> {
             aVal = parseFloat(aVal);
             bVal = parseFloat(bVal);
           }
-          
+
           if (sortOrder === 'asc') {
             return aVal > bVal ? 1 : -1;
           } else {
@@ -3339,21 +4019,21 @@ async function startApplication(): Promise<void> {
               total: totalFiltered,
               totalPages: Math.ceil(totalFiltered / limit),
               hasNext: page * limit < totalFiltered,
-              hasPrev: page > 1
+              hasPrev: page > 1,
             },
             stats: {
               totalSales: stats.totalSales,
               postedSales: stats.postedSales,
               unpostedSales: stats.unpostedSales,
               filteredResults: totalFiltered,
-              searchTerm: search
-            }
-          }
+              searchTerm: search,
+            },
+          },
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -3363,24 +4043,28 @@ async function startApplication(): Promise<void> {
         const page = parseInt(req.query.page as string) || 1;
         const limit = parseInt(req.query.limit as string) || 25;
         const offset = (page - 1) * limit;
-        const search = req.query.search as string || '';
-        const sortBy = req.query.sortBy as string || 'blockNumber';
-        const sortOrder = req.query.sortOrder as string || 'desc';
+        const search = (req.query.search as string) || '';
+        const sortBy = (req.query.sortBy as string) || 'blockNumber';
+        const sortOrder = (req.query.sortOrder as string) || 'desc';
 
         // Get all registrations for proper pagination and filtering
-        const allRegistrations = await databaseService.getRecentRegistrations(1000);
-        
+        const allRegistrations =
+          await databaseService.getRecentRegistrations(1000);
+
         // Apply search filter if provided
         let filteredRegistrations = allRegistrations;
         if (search) {
           const searchLower = search.toLowerCase();
-          filteredRegistrations = allRegistrations.filter(registration => 
-            registration.ensName.toLowerCase().includes(searchLower) ||
-            registration.fullName.toLowerCase().includes(searchLower) ||
-            registration.transactionHash.toLowerCase().includes(searchLower) ||
-            registration.ownerAddress.toLowerCase().includes(searchLower) ||
-            registration.tokenId.includes(search) ||
-            registration.costEth?.includes(search)
+          filteredRegistrations = allRegistrations.filter(
+            (registration) =>
+              registration.ensName.toLowerCase().includes(searchLower) ||
+              registration.fullName.toLowerCase().includes(searchLower) ||
+              registration.transactionHash
+                .toLowerCase()
+                .includes(searchLower) ||
+              registration.ownerAddress.toLowerCase().includes(searchLower) ||
+              registration.tokenId.includes(search) ||
+              registration.costEth?.includes(search)
           );
         }
 
@@ -3388,7 +4072,7 @@ async function startApplication(): Promise<void> {
         filteredRegistrations.sort((a, b) => {
           let aVal: any = a[sortBy as keyof typeof a];
           let bVal: any = b[sortBy as keyof typeof b];
-          
+
           // Handle numeric fields
           if (sortBy === 'blockNumber' || sortBy === 'id') {
             aVal = Number(aVal);
@@ -3397,7 +4081,7 @@ async function startApplication(): Promise<void> {
             aVal = parseFloat(aVal || '0');
             bVal = parseFloat(bVal || '0');
           }
-          
+
           if (sortOrder === 'asc') {
             return aVal > bVal ? 1 : -1;
           } else {
@@ -3406,13 +4090,19 @@ async function startApplication(): Promise<void> {
         });
 
         // Apply pagination
-        const paginatedRegistrations = filteredRegistrations.slice(offset, offset + limit);
+        const paginatedRegistrations = filteredRegistrations.slice(
+          offset,
+          offset + limit
+        );
         const totalFiltered = filteredRegistrations.length;
-        
+
         // Calculate stats
         const totalRegistrations = allRegistrations.length;
-        const pendingTweets = allRegistrations.filter(r => !r.posted).length;
-        const totalValue = allRegistrations.reduce((sum, r) => sum + parseFloat(r.costEth || '0'), 0);
+        const pendingTweets = allRegistrations.filter((r) => !r.posted).length;
+        const totalValue = allRegistrations.reduce(
+          (sum, r) => sum + parseFloat(r.costEth || '0'),
+          0
+        );
 
         res.json({
           success: true,
@@ -3424,21 +4114,21 @@ async function startApplication(): Promise<void> {
               total: totalFiltered,
               totalPages: Math.ceil(totalFiltered / limit),
               hasNext: page * limit < totalFiltered,
-              hasPrev: page > 1
+              hasPrev: page > 1,
             },
             stats: {
               totalRegistrations: totalRegistrations,
               pendingTweets: pendingTweets,
               totalValue: totalValue.toFixed(4),
               filteredResults: totalFiltered,
-              searchTerm: search
-            }
-          }
+              searchTerm: search,
+            },
+          },
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -3467,9 +4157,18 @@ async function startApplication(): Promise<void> {
 
         // Build aggregated entries
         let txEntries = Array.from(txMap.entries()).map(([txHash, rows]) => {
-          const totalEth = rows.reduce((sum, r) => sum + parseFloat(r.costEth || '0'), 0);
-          const totalUsd = rows.reduce((sum, r) => sum + parseFloat(r.costUsd || '0'), 0);
-          const sorted = [...rows].sort((a, b) => parseFloat(b.costEth || '0') - parseFloat(a.costEth || '0'));
+          const totalEth = rows.reduce(
+            (sum, r) => sum + parseFloat(r.costEth || '0'),
+            0
+          );
+          const totalUsd = rows.reduce(
+            (sum, r) => sum + parseFloat(r.costUsd || '0'),
+            0
+          );
+          const sorted = [...rows].sort(
+            (a, b) =>
+              parseFloat(b.costEth || '0') - parseFloat(a.costEth || '0')
+          );
           return {
             txHash,
             renewerAddress: rows[0]?.renewerAddress,
@@ -3481,29 +4180,30 @@ async function startApplication(): Promise<void> {
             totalCostEth: totalEth.toFixed(8),
             totalCostUsd: totalUsd > 0 ? totalUsd.toFixed(2) : null,
             // Top 3 names by cost — same shape as the tweet's "top" line, useful for the dashboard
-            topNames: sorted.slice(0, 3).map(r => ({
+            topNames: sorted.slice(0, 3).map((r) => ({
               ensName: r.ensName,
               fullName: r.fullName,
-              costEth: r.costEth
+              costEth: r.costEth,
             })),
             // Full list of names for drill-down
-            names: sorted.map(r => ({
+            names: sorted.map((r) => ({
               ensName: r.ensName,
               fullName: r.fullName,
               costEth: r.costEth,
               costUsd: r.costUsd,
-              ownerAddress: r.ownerAddress
-            }))
+              ownerAddress: r.ownerAddress,
+            })),
           };
         });
 
         // Search filter (matches against tx_hash, renewer, or any name in the tx)
         if (search) {
           const s = search.toLowerCase();
-          txEntries = txEntries.filter(tx =>
-            tx.txHash.toLowerCase().includes(s) ||
-            (tx.renewerAddress?.toLowerCase().includes(s) ?? false) ||
-            tx.names.some(n => n.fullName.toLowerCase().includes(s))
+          txEntries = txEntries.filter(
+            (tx) =>
+              tx.txHash.toLowerCase().includes(s) ||
+              (tx.renewerAddress?.toLowerCase().includes(s) ?? false) ||
+              tx.names.some((n) => n.fullName.toLowerCase().includes(s))
           );
         }
 
@@ -3520,8 +4220,11 @@ async function startApplication(): Promise<void> {
         // Stats across the full (un-paginated, un-filtered) set
         const totalTxs = txMap.size;
         const totalRows = allRows.length;
-        const pendingTxs = txEntries.filter(t => !t.posted).length;
-        const totalValue = txEntries.reduce((sum, t) => sum + parseFloat(t.totalCostEth), 0);
+        const pendingTxs = txEntries.filter((t) => !t.posted).length;
+        const totalValue = txEntries.reduce(
+          (sum, t) => sum + parseFloat(t.totalCostEth),
+          0
+        );
 
         res.json({
           success: true,
@@ -3533,7 +4236,7 @@ async function startApplication(): Promise<void> {
               total: totalFiltered,
               totalPages: Math.ceil(totalFiltered / limit),
               hasNext: page * limit < totalFiltered,
-              hasPrev: page > 1
+              hasPrev: page > 1,
             },
             stats: {
               totalTxs: totalTxs,
@@ -3541,14 +4244,14 @@ async function startApplication(): Promise<void> {
               pendingTxs: pendingTxs,
               totalValue: totalValue.toFixed(4),
               filteredResults: totalFiltered,
-              searchTerm: search
-            }
-          }
+              searchTerm: search,
+            },
+          },
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -3558,23 +4261,25 @@ async function startApplication(): Promise<void> {
         const page = parseInt(req.query.page as string) || 1;
         const limit = parseInt(req.query.limit as string) || 50;
         const offset = (page - 1) * limit;
-        const search = req.query.search as string || '';
-        const sortBy = req.query.sortBy as string || 'createdAtApi';
-        const sortOrder = req.query.sortOrder as string || 'desc';
+        const search = (req.query.search as string) || '';
+        const sortBy = (req.query.sortBy as string) || 'createdAtApi';
+        const sortOrder = (req.query.sortOrder as string) || 'desc';
 
         // Get all bids for proper pagination and filtering
         const allBids = await databaseService.getRecentBids(1000);
-        
+
         // Apply search filter if provided
         let filteredBids = allBids;
         if (search) {
           const searchLower = search.toLowerCase();
-          filteredBids = allBids.filter(bid => 
-            (bid.ensName && bid.ensName.toLowerCase().includes(searchLower)) ||
-            bid.bidId.toLowerCase().includes(searchLower) ||
-            bid.makerAddress.toLowerCase().includes(searchLower) ||
-            (bid.tokenId && bid.tokenId.includes(search)) ||
-            bid.priceDecimal.includes(search)
+          filteredBids = allBids.filter(
+            (bid) =>
+              (bid.ensName &&
+                bid.ensName.toLowerCase().includes(searchLower)) ||
+              bid.bidId.toLowerCase().includes(searchLower) ||
+              bid.makerAddress.toLowerCase().includes(searchLower) ||
+              (bid.tokenId && bid.tokenId.includes(search)) ||
+              bid.priceDecimal.includes(search)
           );
         }
 
@@ -3605,11 +4310,14 @@ async function startApplication(): Promise<void> {
         // Apply pagination
         const paginatedBids = filteredBids.slice(offset, offset + limit);
         const totalFiltered = filteredBids.length;
-        
+
         // Calculate stats
         const totalBids = allBids.length;
-        const pendingTweets = allBids.filter(b => !b.posted).length;
-        const totalValue = allBids.reduce((sum, b) => sum + parseFloat(b.priceDecimal || '0'), 0);
+        const pendingTweets = allBids.filter((b) => !b.posted).length;
+        const totalValue = allBids.reduce(
+          (sum, b) => sum + parseFloat(b.priceDecimal || '0'),
+          0
+        );
 
         res.json({
           success: true,
@@ -3621,22 +4329,22 @@ async function startApplication(): Promise<void> {
               total: totalFiltered,
               totalPages: Math.ceil(totalFiltered / limit),
               hasNext: page * limit < totalFiltered,
-              hasPrev: page > 1
+              hasPrev: page > 1,
             },
             stats: {
               totalBids: totalBids,
               pendingTweets: pendingTweets,
               totalValue: totalValue.toFixed(4),
               filteredResults: totalFiltered,
-              searchTerm: search
-            }
-          }
+              searchTerm: search,
+            },
+          },
         });
       } catch (error: any) {
         logger.error('Database bids fetch error:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -3646,40 +4354,48 @@ async function startApplication(): Promise<void> {
         const page = parseInt(req.query.page as string) || 1;
         const limit = parseInt(req.query.limit as string) || 10;
         const offset = (page - 1) * limit;
-        const search = req.query.search as string || '';
-        const sortBy = req.query.sortBy as string || 'createdAtApi';
-        const sortOrder = req.query.sortOrder as string || 'desc';
-        const marketplaceFilter = req.query.marketplace as string || '';
-        const statusFilter = req.query.status as string || '';
+        const search = (req.query.search as string) || '';
+        const sortBy = (req.query.sortBy as string) || 'createdAtApi';
+        const sortOrder = (req.query.sortOrder as string) || 'desc';
+        const marketplaceFilter = (req.query.marketplace as string) || '';
+        const statusFilter = (req.query.status as string) || '';
 
         // Get all bids for proper filtering and pagination
         const allBids = await databaseService.getRecentBids(1000);
-        
+
         // Apply search filter if provided
         let filteredBids = allBids;
         if (search) {
           const searchLower = search.toLowerCase();
-          filteredBids = allBids.filter(bid => 
-            (bid.ensName && bid.ensName.toLowerCase().includes(searchLower)) ||
-            bid.bidId.toLowerCase().includes(searchLower) ||
-            bid.makerAddress.toLowerCase().includes(searchLower) ||
-            (bid.sourceName && bid.sourceName.toLowerCase().includes(searchLower)) ||
-            (bid.sourceDomain && bid.sourceDomain.toLowerCase().includes(searchLower)) ||
-            (bid.tokenId && bid.tokenId.includes(search))
+          filteredBids = allBids.filter(
+            (bid) =>
+              (bid.ensName &&
+                bid.ensName.toLowerCase().includes(searchLower)) ||
+              bid.bidId.toLowerCase().includes(searchLower) ||
+              bid.makerAddress.toLowerCase().includes(searchLower) ||
+              (bid.sourceName &&
+                bid.sourceName.toLowerCase().includes(searchLower)) ||
+              (bid.sourceDomain &&
+                bid.sourceDomain.toLowerCase().includes(searchLower)) ||
+              (bid.tokenId && bid.tokenId.includes(search))
           );
         }
 
         // Apply marketplace filter if provided
         if (marketplaceFilter) {
-          filteredBids = filteredBids.filter(bid => 
-            bid.sourceDomain && bid.sourceDomain.toLowerCase().includes(marketplaceFilter.toLowerCase())
+          filteredBids = filteredBids.filter(
+            (bid) =>
+              bid.sourceDomain &&
+              bid.sourceDomain
+                .toLowerCase()
+                .includes(marketplaceFilter.toLowerCase())
           );
         }
 
         // Apply status filter if provided (check if bid is expired)
         if (statusFilter) {
           const now = Math.floor(Date.now() / 1000);
-          filteredBids = filteredBids.filter(bid => {
+          filteredBids = filteredBids.filter((bid) => {
             const isExpired = bid.validUntil < now;
             if (statusFilter === 'active') {
               return !isExpired;
@@ -3694,19 +4410,23 @@ async function startApplication(): Promise<void> {
         filteredBids.sort((a, b) => {
           let aVal: any = a[sortBy as keyof typeof a];
           let bVal: any = b[sortBy as keyof typeof b];
-          
+
           // Handle numeric fields
           if (sortBy === 'priceDecimal') {
             aVal = parseFloat(aVal || '0');
             bVal = parseFloat(bVal || '0');
-          } else if (sortBy === 'validUntil' || sortBy === 'validFrom' || sortBy === 'id') {
+          } else if (
+            sortBy === 'validUntil' ||
+            sortBy === 'validFrom' ||
+            sortBy === 'id'
+          ) {
             aVal = Number(aVal);
             bVal = Number(bVal);
           } else if (sortBy === 'createdAtApi' || sortBy === 'updatedAtApi') {
             aVal = new Date(aVal).getTime();
             bVal = new Date(bVal).getTime();
           }
-          
+
           if (sortOrder === 'asc') {
             return aVal > bVal ? 1 : -1;
           } else {
@@ -3717,7 +4437,7 @@ async function startApplication(): Promise<void> {
         // Apply pagination
         const paginatedBids = filteredBids.slice(offset, offset + limit);
         const totalFiltered = filteredBids.length;
-        
+
         res.json({
           success: true,
           bids: paginatedBids,
@@ -3729,36 +4449,43 @@ async function startApplication(): Promise<void> {
           stats: {
             totalBids: allBids.length,
             filteredBids: totalFiltered,
-            activeBids: allBids.filter(bid => bid.validUntil > Math.floor(Date.now() / 1000)).length,
-            expiredBids: allBids.filter(bid => bid.validUntil <= Math.floor(Date.now() / 1000)).length,
+            activeBids: allBids.filter(
+              (bid) => bid.validUntil > Math.floor(Date.now() / 1000)
+            ).length,
+            expiredBids: allBids.filter(
+              (bid) => bid.validUntil <= Math.floor(Date.now() / 1000)
+            ).length,
             searchTerm: search,
             marketplaceFilter,
-            statusFilter
-          }
+            statusFilter,
+          },
         });
       } catch (error: any) {
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
 
     app.post('/api/database/migrate-schema', requireAuth, async (req, res) => {
       try {
-        logger.warn('Database schema migration requested - this will DROP and RECREATE tables!');
-        
+        logger.warn(
+          'Database schema migration requested - this will DROP and RECREATE tables!'
+        );
+
         await databaseService.migrateSchema();
-        
+
         res.json({
           success: true,
-          message: 'Database schema migration completed successfully. Tables recreated with new schema.'
+          message:
+            'Database schema migration completed successfully. Tables recreated with new schema.',
         });
       } catch (error: any) {
         logger.error('Database schema migration failed:', error.message);
         res.status(500).json({
           success: false,
-          error: error.message
+          error: error.message,
         });
       }
     });
@@ -3768,14 +4495,14 @@ async function startApplication(): Promise<void> {
       try {
         const { filename } = req.params;
         const imageData = await databaseService.getGeneratedImage(filename);
-        
+
         if (!imageData) {
           return res.status(404).json({
             success: false,
-            error: 'Image not found'
+            error: 'Image not found',
           });
         }
-        
+
         res.setHeader('Content-Type', imageData.contentType);
         res.setHeader('Cache-Control', 'public, max-age=3600'); // Cache for 1 hour
         res.send(imageData.buffer);
@@ -3783,7 +4510,7 @@ async function startApplication(): Promise<void> {
         logger.error('Error serving generated image:', error.message);
         res.status(500).json({
           success: false,
-          error: 'Failed to retrieve image'
+          error: 'Failed to retrieve image',
         });
       }
     });
@@ -3802,7 +4529,6 @@ async function startApplication(): Promise<void> {
       attributes: any[];
     }
 
-
     // Contract format detection
     interface ContractFormat {
       type: 'legacy' | 'enhanced' | 'referral';
@@ -3812,21 +4538,26 @@ async function startApplication(): Promise<void> {
     const CONTRACT_FORMATS: Record<string, ContractFormat> = {
       '0x283af0b28c62c092c9727f1ee09c02ca627eb7f5': {
         type: 'legacy',
-        description: 'ENS ETH Registrar Controller (Legacy)'
+        description: 'ENS ETH Registrar Controller (Legacy)',
       },
       '0x253553366da8546fc250f225fe3d25d0c782303b': {
         type: 'enhanced',
-        description: 'ENS ETH Registrar Controller (v2)'
+        description: 'ENS ETH Registrar Controller (v2)',
       },
       '0x59e16fccd424cc24e280be16e11bcd56fb0ce547': {
         type: 'referral',
-        description: 'ENS ETH Registrar Controller (v3)'
-      }
+        description: 'ENS ETH Registrar Controller (v3)',
+      },
     };
 
     function getContractFormat(contractAddress: string): ContractFormat {
       const format = CONTRACT_FORMATS[contractAddress.toLowerCase()];
-      return format || { type: 'legacy', description: 'Unknown (defaulting to legacy)' };
+      return (
+        format || {
+          type: 'legacy',
+          description: 'Unknown (defaulting to legacy)',
+        }
+      );
     }
 
     // Multi-format data extraction interface
@@ -3839,10 +4570,15 @@ async function startApplication(): Promise<void> {
     }
 
     // Helper functions for decoding ENS registration data
-    function extractRegistrationData(data: string, contractAddress: string): ExtractedRegistrationData {
+    function extractRegistrationData(
+      data: string,
+      contractAddress: string
+    ): ExtractedRegistrationData {
       const format = getContractFormat(contractAddress);
-      logger.info(`Processing ${format.description} format for contract: ${contractAddress}`);
-      
+      logger.info(
+        `Processing ${format.description} format for contract: ${contractAddress}`
+      );
+
       switch (format.type) {
         case 'legacy':
           return extractLegacyFormatData(data);
@@ -3851,7 +4587,9 @@ async function startApplication(): Promise<void> {
         case 'referral':
           return extractReferralFormatData(data);
         default:
-          logger.warn(`Unknown contract format, defaulting to legacy for: ${contractAddress}`);
+          logger.warn(
+            `Unknown contract format, defaulting to legacy for: ${contractAddress}`
+          );
           return extractLegacyFormatData(data);
       }
     }
@@ -3859,102 +4597,124 @@ async function startApplication(): Promise<void> {
     function extractLegacyFormatData(data: string): ExtractedRegistrationData {
       try {
         const cleanData = data.slice(2); // Remove 0x prefix
-        
+
         // Legacy format: [offset][cost][expires][stringLength][stringData]
         const costHex = cleanData.slice(64, 128); // Position 2
         const cost = BigInt('0x' + costHex).toString();
-        
+
         // Extract ENS name with proper offset handling
         const nameOffset = parseInt(cleanData.slice(0, 64), 16) * 2;
-        const nameLength = parseInt(cleanData.slice(nameOffset, nameOffset + 64), 16);
-        const nameHex = cleanData.slice(nameOffset + 64, nameOffset + 64 + nameLength * 2);
+        const nameLength = parseInt(
+          cleanData.slice(nameOffset, nameOffset + 64),
+          16
+        );
+        const nameHex = cleanData.slice(
+          nameOffset + 64,
+          nameOffset + 64 + nameLength * 2
+        );
         const nameBuffer = Buffer.from(nameHex, 'hex');
         const ensName = nameBuffer.toString('utf8').replace(/\0/g, ''); // Remove null bytes
-        
+
         return {
           ensName,
           cost,
-          contractFormat: 'legacy'
+          contractFormat: 'legacy',
         };
       } catch (error) {
         logger.error('Error extracting legacy format data:', error);
         return {
           ensName: 'unknown',
           cost: '0',
-          contractFormat: 'legacy'
+          contractFormat: 'legacy',
         };
       }
     }
 
-    function extractEnhancedFormatData(data: string): ExtractedRegistrationData {
+    function extractEnhancedFormatData(
+      data: string
+    ): ExtractedRegistrationData {
       try {
         const cleanData = data.slice(2); // Remove 0x prefix
-        
+
         // Enhanced format: [offset][baseCost][premium][expires][stringLength][stringData]
-        const baseCostHex = cleanData.slice(64, 128);   // Position 2
-        const premiumHex = cleanData.slice(128, 192);   // Position 3
-        
+        const baseCostHex = cleanData.slice(64, 128); // Position 2
+        const premiumHex = cleanData.slice(128, 192); // Position 3
+
         const baseCost = BigInt('0x' + baseCostHex);
         const premium = BigInt('0x' + premiumHex);
         const totalCost = baseCost + premium;
-        
+
         // Extract ENS name with proper offset handling
         const nameOffset = parseInt(cleanData.slice(0, 64), 16) * 2;
-        const nameLength = parseInt(cleanData.slice(nameOffset, nameOffset + 64), 16);
-        const nameHex = cleanData.slice(nameOffset + 64, nameOffset + 64 + nameLength * 2);
+        const nameLength = parseInt(
+          cleanData.slice(nameOffset, nameOffset + 64),
+          16
+        );
+        const nameHex = cleanData.slice(
+          nameOffset + 64,
+          nameOffset + 64 + nameLength * 2
+        );
         const nameBuffer = Buffer.from(nameHex, 'hex');
         const ensName = nameBuffer.toString('utf8').replace(/\0/g, ''); // Remove null bytes
-        
+
         return {
           ensName,
           cost: totalCost.toString(),
           contractFormat: 'enhanced',
           baseCost: baseCost.toString(),
-          premium: premium.toString()
+          premium: premium.toString(),
         };
       } catch (error) {
         logger.error('Error extracting enhanced format data:', error);
         return {
           ensName: 'unknown',
           cost: '0',
-          contractFormat: 'enhanced'
+          contractFormat: 'enhanced',
         };
       }
     }
 
-    function extractReferralFormatData(data: string): ExtractedRegistrationData {
+    function extractReferralFormatData(
+      data: string
+    ): ExtractedRegistrationData {
       try {
         const cleanData = data.slice(2); // Remove 0x prefix
-        
+
         // Referral format: [offset][baseCost][premium][expires][referrer][stringLength][stringData]
-        const baseCostHex = cleanData.slice(64, 128);   // Position 2
-        const premiumHex = cleanData.slice(128, 192);   // Position 3
+        const baseCostHex = cleanData.slice(64, 128); // Position 2
+        const premiumHex = cleanData.slice(128, 192); // Position 3
         // Note: expires at position 4, referrer at position 5
-        
+
         const baseCost = BigInt('0x' + baseCostHex);
         const premium = BigInt('0x' + premiumHex);
         const totalCost = baseCost + premium;
-        
+
         // Extract ENS name with proper offset handling
         const nameOffset = parseInt(cleanData.slice(0, 64), 16) * 2;
-        const nameLength = parseInt(cleanData.slice(nameOffset, nameOffset + 64), 16);
-        const nameHex = cleanData.slice(nameOffset + 64, nameOffset + 64 + nameLength * 2);
+        const nameLength = parseInt(
+          cleanData.slice(nameOffset, nameOffset + 64),
+          16
+        );
+        const nameHex = cleanData.slice(
+          nameOffset + 64,
+          nameOffset + 64 + nameLength * 2
+        );
         const nameBuffer = Buffer.from(nameHex, 'hex');
         const ensName = nameBuffer.toString('utf8').replace(/\0/g, ''); // Remove null bytes
-        
+
         return {
           ensName,
           cost: totalCost.toString(),
           contractFormat: 'referral',
           baseCost: baseCost.toString(),
-          premium: premium.toString()
+          premium: premium.toString(),
         };
       } catch (error) {
         logger.error('Error extracting referral format data:', error);
         return {
           ensName: 'unknown',
           cost: '0',
-          contractFormat: 'referral'
+          contractFormat: 'referral',
         };
       }
     }
@@ -3963,103 +4723,32 @@ async function startApplication(): Promise<void> {
     app.post('/webhook/salesv2', (req, res) => {
       // Capture raw body manually since QuickNode doesn't send Content-Type
       let rawBody = Buffer.alloc(0);
-      
+
       req.on('data', (chunk) => {
         rawBody = Buffer.concat([rawBody, chunk]);
       });
-      
+
       req.on('end', async () => {
         try {
           logger.info('🚀 QuickNode Sales webhook received (salesv2)');
-          
-          // Log raw request details for debugging
-          logger.info('Request method:', req.method);
-          logger.info('Request headers:', JSON.stringify(req.headers, null, 2));
-          logger.info('Raw body length:', rawBody.length);
-          logger.info('Content-Type:', req.headers['content-type'] || 'not specified');
-          logger.info('Content-Encoding:', req.headers['content-encoding'] || 'not specified');
-          
-          // Check if body exists
-          if (rawBody.length > 0) {
-            logger.info('Raw body (first 100 chars):', rawBody.toString('utf8').substring(0, 100));
-          }
-        
-          // QuickNode Webhook Security Verification
-          const qnSignature = req.headers['x-qn-signature'] as string;
-          const qnNonce = req.headers['x-qn-nonce'] as string;
-          const qnTimestamp = req.headers['x-qn-timestamp'] as string;
-          const quickNodeSecret = config.quicknode.salesWebhookSecret;
-          
-          if (qnSignature && qnNonce && qnTimestamp) {
-            if (!quickNodeSecret) {
-              logger.warn('⚠️ QUICKNODE_SECRET not configured - skipping signature verification');
-            }
-            try {
-              // Create the string to sign: nonce + timestamp + raw_payload (QuickNode format)
-              const bodyString = rawBody.toString('utf8');
-              const stringToSign = qnNonce + qnTimestamp + bodyString;
-              
-              // Only verify signature if secret is configured
-              if (quickNodeSecret) {
-                // Create expected signature using HMAC-SHA256
-                const expectedSignature = createHmac('sha256', quickNodeSecret)
-                  .update(stringToSign)
-                  .digest('hex');
-                
-                logger.info('🔐 QuickNode signature verification:', {
-                  provided: qnSignature,
-                  expected: expectedSignature,
-                  timestamp: qnTimestamp,
-                  nonce: qnNonce,
-                  stringToSign: stringToSign.substring(0, 200) + (stringToSign.length > 200 ? '...' : ''),
-                  stringLength: stringToSign.length,
-                  matches: qnSignature === expectedSignature,
-                  // Debug info
-                  secretLength: quickNodeSecret ? quickNodeSecret.length : 0,
-                  secretPreview: quickNodeSecret ? quickNodeSecret.substring(0, 8) + '...' : 'NOT_SET',
-                  bodyLength: rawBody.length,
-                  bodyPreview: rawBody.toString('utf8').substring(0, 100),
-                  nonceLength: qnNonce.length,
-                  timestampLength: qnTimestamp.length
-                });
-                
-                if (!timingSafeEqual(Buffer.from(qnSignature, 'hex'), Buffer.from(expectedSignature, 'hex'))) {
-                  logger.error('❌ QuickNode webhook signature verification failed!');
-                  return res.status(401).json({
-                    success: false,
-                    error: 'Webhook signature verification failed',
-                    message: 'Invalid QuickNode signature'
-                  });
-                }
-                
-                logger.info('✅ QuickNode webhook signature verified successfully');
-              }
-              
-            } catch (sigError: any) {
-              logger.error('❌ QuickNode signature verification error:', sigError);
-              return res.status(500).json({
-                success: false,
-                error: 'Signature verification error',
-                message: sigError.message
-              });
-            }
-          } else {
-            logger.warn('⚠️ QuickNode webhook missing security headers');
-          }
-        
+
+          if (!verifyMarketWebhook(req, res, rawBody, config.quicknode.salesWebhookSecret)) return;
+          const grails = req.get('x-grails-delivery-id') !== undefined;
+
           // Handle the webhook data using manually captured rawBody
           let webhookData;
-          
+
           // Check if body is empty
           if (rawBody.length === 0) {
+            if (grails) return res.status(400).json({ success: false, error: 'Empty delivery' });
             logger.warn('⚠️ Webhook received with empty body');
-            return res.status(200).json({ 
-              success: true, 
+            return res.status(200).json({
+              success: true,
               message: 'Webhook received but body is empty',
-              type: 'empty_body'
+              type: 'empty_body',
             });
           }
-          
+
           // Handle potential gzip compression
           let processedBody: Buffer = rawBody;
           try {
@@ -4070,54 +4759,71 @@ async function startApplication(): Promise<void> {
               processedBody = Buffer.from(decompressed);
             } else {
               // Try to detect gzip by magic bytes
-              if (rawBody.length >= 2 && rawBody[0] === 0x1f && rawBody[1] === 0x8b) {
+              if (
+                rawBody.length >= 2 &&
+                rawBody[0] === 0x1f &&
+                rawBody[1] === 0x8b
+              ) {
                 logger.info('🗜️ Detected gzip magic bytes, decompressing...');
                 const decompressed = gunzipSync(rawBody);
                 processedBody = Buffer.from(decompressed);
               }
             }
           } catch (gzipError: any) {
-            logger.warn('⚠️ Failed to decompress (not gzipped?):', gzipError.message);
+            logger.warn(
+              '⚠️ Failed to decompress (not gzipped?):',
+              gzipError.message
+            );
             processedBody = rawBody;
           }
-        
-        // Convert buffer to string and then parse as JSON
-        try {
-          const bodyString = processedBody.toString('utf8');
-          logger.debug('Full processed body string:', bodyString);
-          
-          // Try to parse as JSON
-          webhookData = JSON.parse(bodyString);
-          logger.info('📝 Successfully parsed body as JSON');
-          logger.info('Parsed webhook data:', JSON.stringify(webhookData, null, 2));
-          
-        } catch (parseError: any) {
-          logger.error('❌ Failed to parse body as JSON:', parseError);
-          logger.error('Full processed body content:', processedBody.toString('utf8'));
-          return res.status(400).json({
-            success: false,
-            error: 'Invalid JSON in request body',
-            rawBody: processedBody.toString('utf8'),
-            parseError: parseError.message || 'Unknown parse error'
-          });
-        }
-        
-        // Check if we have orderFulfilled data
-        if (!webhookData.orderFulfilled || !Array.isArray(webhookData.orderFulfilled)) {
-          logger.warn('No orderFulfilled data found in webhook');
-          return res.status(200).json({ 
-            success: true, 
-            message: 'Webhook received but no orderFulfilled data to process',
-            type: 'no_orders'
-          });
-        }
-        
-        // Process webhook data using QuickNodeSalesService
-        const results = await quickNodeSalesService.processWebhookData(webhookData);
-        
-          // Return success response
-          res.status(200).json({ 
-            success: true, 
+
+          // Convert buffer to string and then parse as JSON
+          try {
+            const bodyString = processedBody.toString('utf8');
+            logger.debug('Full processed body string:', bodyString);
+
+            // Try to parse as JSON
+            webhookData = JSON.parse(bodyString);
+            logger.info('📝 Successfully parsed body as JSON');
+            logger.info(
+              'Parsed webhook data:',
+              JSON.stringify(webhookData, null, 2)
+            );
+          } catch (parseError: any) {
+            logger.error('❌ Failed to parse body as JSON:', parseError);
+            logger.error(
+              'Full processed body content:',
+              processedBody.toString('utf8')
+            );
+            return res.status(400).json({
+              success: false,
+              error: 'Invalid JSON in request body',
+              rawBody: processedBody.toString('utf8'),
+              parseError: parseError.message || 'Unknown parse error',
+            });
+          }
+
+          // Check if we have orderFulfilled data
+          if (
+            !webhookData.orderFulfilled ||
+            !Array.isArray(webhookData.orderFulfilled)
+          ) {
+            logger.warn('No orderFulfilled data found in webhook');
+            if (grails) return res.status(400).json({ success: false, error: 'Expected orderFulfilled array' });
+            return res.status(200).json({
+              success: true,
+              message: 'Webhook received but no orderFulfilled data to process',
+              type: 'no_orders',
+            });
+          }
+
+          // Process webhook data using QuickNodeSalesService
+          const results =
+            await quickNodeSalesService.processWebhookData(webhookData);
+
+          const success = !grails || results.errors === 0;
+          res.status(success ? 200 : 503).json({
+            success,
             message: 'QuickNode sales webhook processed successfully',
             type: 'salesv2',
             results: {
@@ -4125,31 +4831,30 @@ async function startApplication(): Promise<void> {
               processed: results.processed,
               stored: results.stored,
               skipped: results.skipped,
-              errors: results.errors
-            }
+              errors: results.errors,
+            },
           });
-          
         } catch (error: any) {
           logger.error('❌ QuickNode sales webhook error:');
           logger.error('Error message:', error.message || 'No error message');
           logger.error('Error stack:', error.stack || 'No stack trace');
           logger.error('Full error object:', JSON.stringify(error, null, 2));
-          
+
           res.status(500).json({
             success: false,
             error: 'QuickNode sales webhook processing failed',
             message: error.message || 'Unknown error occurred',
-            errorType: error.name || 'Unknown'
+            errorType: error.name || 'Unknown',
           });
         }
       });
-      
+
       req.on('error', (err) => {
         logger.error('❌ QuickNode webhook request error:', err);
         res.status(500).json({
           success: false,
           error: 'Request error',
-          message: err.message
+          message: err.message,
         });
       });
     });
@@ -4158,86 +4863,32 @@ async function startApplication(): Promise<void> {
     app.post('/webhook/quicknode-registrations', (req, res) => {
       // Capture raw body manually since QuickNode doesn't send Content-Type
       let rawBody = Buffer.alloc(0);
-      
+
       req.on('data', (chunk) => {
         rawBody = Buffer.concat([rawBody, chunk]);
       });
-      
+
       req.on('end', async () => {
         try {
           logger.info('🚀 QuickNode Registration webhook received');
-          
-          // Log raw request details for debugging
-          logger.info('Request method:', req.method);
-          logger.info('Request headers:', JSON.stringify(req.headers, null, 2));
-          logger.info('Raw body length:', rawBody.length);
-          logger.info('Content-Type:', req.headers['content-type'] || 'not specified');
-          logger.info('Content-Encoding:', req.headers['content-encoding'] || 'not specified');
-          
-          // Check if body exists
-          if (rawBody.length > 0) {
-            logger.info('Raw body (first 100 chars):', rawBody.toString('utf8').substring(0, 100));
-          }
-        
-          // QuickNode Webhook Security Verification
-          const qnSignature = req.headers['x-qn-signature'] as string;
-          const qnNonce = req.headers['x-qn-nonce'] as string;
-          const qnTimestamp = req.headers['x-qn-timestamp'] as string;
-          const quickNodeSecret = config.quicknode.registrationsWebhookSecret;
-          
-          if (qnSignature && qnNonce && qnTimestamp && quickNodeSecret) {
-            try {
-              // Create the string to sign: nonce + timestamp + raw_payload (QuickNode format)
-              const bodyString = rawBody.toString('utf8');
-              const stringToSign = qnNonce + qnTimestamp + bodyString;
-              
-              // Create expected signature using HMAC-SHA256
-              const expectedSignature = createHmac('sha256', quickNodeSecret)
-                .update(stringToSign)
-                .digest('hex');
-              
-              logger.info('🔐 QuickNode registration webhook signature verification:', {
-                provided: qnSignature,
-                expected: expectedSignature,
-                matches: qnSignature === expectedSignature
-              });
-              
-              if (!timingSafeEqual(Buffer.from(qnSignature, 'hex'), Buffer.from(expectedSignature, 'hex'))) {
-                logger.error('❌ QuickNode registration webhook signature verification failed!');
-                return res.status(401).json({
-                  success: false,
-                  error: 'Webhook signature verification failed',
-                  message: 'Invalid QuickNode signature'
-                });
-              }
-              
-              logger.info('✅ QuickNode registration webhook signature verified successfully');
-              
-            } catch (sigError: any) {
-              logger.error('❌ QuickNode registration signature verification error:', sigError);
-              return res.status(500).json({
-                success: false,
-                error: 'Signature verification error',
-                message: sigError.message
-              });
-            }
-          } else {
-            logger.warn('⚠️ QuickNode registration webhook signature verification skipped - missing headers or secret');
-          }
-        
+
+          if (!verifyMarketWebhook(req, res, rawBody, config.quicknode.registrationsWebhookSecret)) return;
+          const grails = req.get('x-grails-delivery-id') !== undefined;
+
           // Handle the webhook data using manually captured rawBody
           let webhookData;
-          
+
           // Check if body is empty
           if (rawBody.length === 0) {
+            if (grails) return res.status(400).json({ success: false, error: 'Empty delivery' });
             logger.warn('⚠️ Registration webhook received with empty body');
-            return res.status(200).json({ 
-              success: true, 
+            return res.status(200).json({
+              success: true,
               message: 'Registration webhook received but body is empty',
-              type: 'empty_body'
+              type: 'empty_body',
             });
           }
-          
+
           // Handle potential gzip compression
           let processedBody: Buffer = rawBody;
           try {
@@ -4248,84 +4899,107 @@ async function startApplication(): Promise<void> {
               processedBody = Buffer.from(decompressed);
             } else {
               // Try to detect gzip by magic bytes
-              if (rawBody.length >= 2 && rawBody[0] === 0x1f && rawBody[1] === 0x8b) {
-                logger.info('🗜️ Detected gzip magic bytes in registration data, decompressing...');
+              if (
+                rawBody.length >= 2 &&
+                rawBody[0] === 0x1f &&
+                rawBody[1] === 0x8b
+              ) {
+                logger.info(
+                  '🗜️ Detected gzip magic bytes in registration data, decompressing...'
+                );
                 const decompressed = gunzipSync(rawBody);
                 processedBody = Buffer.from(decompressed);
               }
             }
           } catch (gzipError: any) {
-            logger.warn('⚠️ Failed to decompress registration data (not gzipped?):', gzipError.message);
+            logger.warn(
+              '⚠️ Failed to decompress registration data (not gzipped?):',
+              gzipError.message
+            );
             processedBody = rawBody;
           }
-        
-        // Convert buffer to string and then parse as JSON
-        try {
-          const bodyString = processedBody.toString('utf8');
-          logger.debug('📊 Full registration payload:', bodyString);
-          
-          // Try to parse as JSON
-          webhookData = JSON.parse(bodyString);
-          logger.info('✅ Successfully parsed registration body as JSON');
-          logger.info('📋 Parsed webhook data structure:', JSON.stringify({
-            hasLogs: !!webhookData.logs,
-            logsCount: webhookData.logs ? webhookData.logs.length : 0,
-            hasBlock: !!webhookData.block
-          }));
-          
-          // Log detailed structure of logs for development
-          if (webhookData.logs && webhookData.logs.length > 0) {
-            logger.info('🔍 First log sample:', JSON.stringify(webhookData.logs[0], null, 2));
+
+          // Convert buffer to string and then parse as JSON
+          try {
+            const bodyString = processedBody.toString('utf8');
+            logger.debug('📊 Full registration payload:', bodyString);
+
+            // Try to parse as JSON
+            webhookData = JSON.parse(bodyString);
+            logger.info('✅ Successfully parsed registration body as JSON');
+            logger.info(
+              '📋 Parsed webhook data structure:',
+              JSON.stringify({
+                hasLogs: !!webhookData.logs,
+                logsCount: webhookData.logs ? webhookData.logs.length : 0,
+                hasBlock: !!webhookData.block,
+              })
+            );
+
+            // Log detailed structure of logs for development
+            if (webhookData.logs && webhookData.logs.length > 0) {
+              logger.info(
+                '🔍 First log sample:',
+                JSON.stringify(webhookData.logs[0], null, 2)
+              );
+            }
+          } catch (parseError: any) {
+            logger.error(
+              '❌ Failed to parse registration webhook data as JSON:',
+              parseError.message
+            );
+            logger.info(
+              'Raw registration data that failed to parse:',
+              processedBody.toString('utf8')
+            );
+            return res.status(400).json({
+              success: false,
+              error: 'JSON parse error',
+              message: parseError.message,
+            });
           }
-          
-        } catch (parseError: any) {
-          logger.error('❌ Failed to parse registration webhook data as JSON:', parseError.message);
-          logger.info('Raw registration data that failed to parse:', processedBody.toString('utf8'));
-          return res.status(400).json({
+
+          if (grails && !Array.isArray(webhookData?.nameRegistered)) {
+            return res.status(400).json({ success: false, error: 'Expected nameRegistered array' });
+          }
+
+          try {
+            await quickNodeRegistrationService.processRegistrations(
+              webhookData, grails ? 'grails' : 'quicknode'
+            );
+            logger.info('✅ QuickNode registration processing complete');
+          } catch (processingError: any) {
+            logger.error(
+              '❌ QuickNode registration processing failed:',
+              processingError.message
+            );
+            return res.status(500).json({
+              success: false,
+              error: 'Registration processing failed',
+              details: processingError.message,
+            });
+          }
+
+          res.status(200).json({
+            success: true,
+            type: 'quicknode-registrations',
+            results: grails
+              ? { eventsReceived: webhookData.nameRegistered.length, errors: 0 }
+              : { logsReceived: webhookData.logs?.length ?? 0, processed: 0, skipped: 0, errors: 0 },
+          });
+        } catch (error: any) {
+          logger.error(
+            '❌ Error processing QuickNode registration webhook:',
+            error.message
+          );
+          res.status(500).json({
             success: false,
-            error: 'JSON parse error',
-            message: parseError.message
+            error: 'Webhook processing failed',
+            message: error.message,
           });
         }
-
-        // Process registration events through QuickNodeRegistrationService
-        logger.info('⏭️ Registration data parsed successfully - ready for processing service');
-        
-        try {
-          await quickNodeRegistrationService.processRegistrations(webhookData);
-          logger.info('✅ QuickNode registration processing complete');
-        } catch (processingError: any) {
-          logger.error('❌ QuickNode registration processing failed:', processingError.message);
-          return res.status(500).json({
-            success: false,
-            error: 'Registration processing failed',
-            details: processingError.message
-          });
-        }
-
-        // Return success response
-        res.status(200).json({ 
-          success: true,
-          message: 'QuickNode registration webhook processed successfully', 
-          type: 'quicknode-registrations',
-          results: {
-            logsReceived: webhookData.logs ? webhookData.logs.length : 0,
-            processed: 0, // TODO: Update when processing is implemented
-            skipped: 0,
-            errors: 0
-          }
-        });
-        
-      } catch (error: any) {
-        logger.error('❌ Error processing QuickNode registration webhook:', error.message);
-        res.status(500).json({ 
-          success: false,
-          error: 'Webhook processing failed',
-          message: error.message
-        });
-      }
+      });
     });
-  });
 
     // QuickNode Renewal Webhook — handles NameRenewed events from ENS Registrar Controllers.
     // Payload may contain events from MULTIPLE txs in one block (QuickNode delivers per block).
@@ -4342,7 +5016,7 @@ async function startApplication(): Promise<void> {
     // retry that does sneak in (e.g. one already in flight when we ACK'd). The DB layer also
     // dedupes via INSERT … ON CONFLICT DO NOTHING, so duplicate rows are impossible regardless.
     const RENEWAL_SIGNATURE_TTL_MS = 10 * 60 * 1000; // 10 min (QuickNode retries within seconds)
-    const RENEWAL_SIGNATURE_MAX = 1000;             // hard upper bound on memory use
+    const RENEWAL_SIGNATURE_MAX = 1000; // hard upper bound on memory use
     const recentRenewalSignatures = new Map<string, number>(); // signature -> expiresAt (ms)
 
     const seenRenewalSignature = (sig: string): boolean => {
@@ -4374,66 +5048,18 @@ async function startApplication(): Promise<void> {
         try {
           logger.info('🚀 QuickNode Renewal webhook received');
 
-          logger.info('Request method:', req.method);
-          logger.info('Raw body length:', rawBody.length);
-          logger.info('Content-Type:', req.headers['content-type'] || 'not specified');
-          logger.info('Content-Encoding:', req.headers['content-encoding'] || 'not specified');
-
-          if (rawBody.length > 0) {
-            logger.info('Raw body (first 100 chars):', rawBody.toString('utf8').substring(0, 100));
-          }
-
-          // QuickNode Webhook Security Verification (HMAC-SHA256)
-          const qnSignature = req.headers['x-qn-signature'] as string;
-          const qnNonce = req.headers['x-qn-nonce'] as string;
-          const qnTimestamp = req.headers['x-qn-timestamp'] as string;
-          const quickNodeSecret = config.quicknode.renewalsWebhookSecret;
-
-          if (qnSignature && qnNonce && qnTimestamp && quickNodeSecret) {
-            try {
-              const bodyString = rawBody.toString('utf8');
-              const stringToSign = qnNonce + qnTimestamp + bodyString;
-
-              const expectedSignature = createHmac('sha256', quickNodeSecret)
-                .update(stringToSign)
-                .digest('hex');
-
-              logger.info('🔐 QuickNode renewal webhook signature verification:', {
-                provided: qnSignature,
-                expected: expectedSignature,
-                matches: qnSignature === expectedSignature
-              });
-
-              if (!timingSafeEqual(Buffer.from(qnSignature, 'hex'), Buffer.from(expectedSignature, 'hex'))) {
-                logger.error('❌ QuickNode renewal webhook signature verification failed!');
-                return res.status(401).json({
-                  success: false,
-                  error: 'Webhook signature verification failed',
-                  message: 'Invalid QuickNode signature'
-                });
-              }
-
-              logger.info('✅ QuickNode renewal webhook signature verified successfully');
-
-            } catch (sigError: any) {
-              logger.error('❌ QuickNode renewal signature verification error:', sigError);
-              return res.status(500).json({
-                success: false,
-                error: 'Signature verification error',
-                message: sigError.message
-              });
-            }
-          } else {
-            logger.warn('⚠️ QuickNode renewal webhook signature verification skipped - missing headers or secret');
-          }
+          if (!verifyMarketWebhook(req, res, rawBody, config.quicknode.renewalsWebhookSecret)) return;
+          const grails = req.get('x-grails-delivery-id') !== undefined;
+          const qnSignature = req.get('x-qn-signature');
 
           // Empty body guard
           if (rawBody.length === 0) {
+            if (grails) return res.status(400).json({ success: false, error: 'Empty delivery' });
             logger.warn('⚠️ Renewal webhook received with empty body');
             return res.status(200).json({
               success: true,
               message: 'Renewal webhook received but body is empty',
-              type: 'empty_body'
+              type: 'empty_body',
             });
           }
 
@@ -4445,14 +5071,23 @@ async function startApplication(): Promise<void> {
               const decompressed = gunzipSync(rawBody);
               processedBody = Buffer.from(decompressed);
             } else {
-              if (rawBody.length >= 2 && rawBody[0] === 0x1f && rawBody[1] === 0x8b) {
-                logger.info('🗜️ Detected gzip magic bytes in renewal data, decompressing...');
+              if (
+                rawBody.length >= 2 &&
+                rawBody[0] === 0x1f &&
+                rawBody[1] === 0x8b
+              ) {
+                logger.info(
+                  '🗜️ Detected gzip magic bytes in renewal data, decompressing...'
+                );
                 const decompressed = gunzipSync(rawBody);
                 processedBody = Buffer.from(decompressed);
               }
             }
           } catch (gzipError: any) {
-            logger.warn('⚠️ Failed to decompress renewal data (not gzipped?):', gzipError.message);
+            logger.warn(
+              '⚠️ Failed to decompress renewal data (not gzipped?):',
+              gzipError.message
+            );
             processedBody = rawBody;
           }
 
@@ -4463,48 +5098,74 @@ async function startApplication(): Promise<void> {
             logger.debug('📊 Full renewal payload:', bodyString);
             webhookData = JSON.parse(bodyString);
             logger.info('✅ Successfully parsed renewal body as JSON');
-            logger.info('📋 Parsed renewal data structure:', JSON.stringify({
-              hasNameRenewed: !!webhookData.nameRenewed,
-              nameRenewedCount: webhookData.nameRenewed ? webhookData.nameRenewed.length : 0
-            }));
+            logger.info(
+              '📋 Parsed renewal data structure:',
+              JSON.stringify({
+                hasNameRenewed: !!webhookData.nameRenewed,
+                nameRenewedCount: webhookData.nameRenewed
+                  ? webhookData.nameRenewed.length
+                  : 0,
+              })
+            );
           } catch (parseError: any) {
-            logger.error('❌ Failed to parse renewal webhook data as JSON:', parseError.message);
-            logger.info('Raw renewal data that failed to parse:', processedBody.toString('utf8'));
+            logger.error(
+              '❌ Failed to parse renewal webhook data as JSON:',
+              parseError.message
+            );
+            logger.info(
+              'Raw renewal data that failed to parse:',
+              processedBody.toString('utf8')
+            );
             return res.status(400).json({
               success: false,
               error: 'JSON parse error',
-              message: parseError.message
+              message: parseError.message,
             });
           }
 
           // Validate expected payload shape
-          if (!webhookData.nameRenewed || !Array.isArray(webhookData.nameRenewed)) {
+          if (
+            !webhookData.nameRenewed ||
+            !Array.isArray(webhookData.nameRenewed)
+          ) {
+            if (grails) return res.status(400).json({ success: false, error: 'Expected nameRenewed array' });
             logger.warn('No nameRenewed array found in renewal webhook');
             return res.status(200).json({
               success: true,
               message: 'Webhook received but no nameRenewed data to process',
-              type: 'no_renewals'
+              type: 'no_renewals',
             });
           }
 
           const eventsReceived = webhookData.nameRenewed.length;
 
+          // Grails persists each transaction and retries it until the bot commits.
+          if (grails) {
+            const results = await quickNodeRenewalService.processRenewals(webhookData, undefined, { requireCompleteTx: true });
+            const success = results.errors === 0;
+            return res.status(success ? 200 : 503).json({ success, results: { eventsReceived, ...results } });
+          }
+
           // Short-circuit retries of an identical signed payload that we've already
           // started processing. Cheap, in-memory, bounded.
           if (qnSignature && seenRenewalSignature(qnSignature)) {
-            logger.warn(`♻️ QuickNode renewal webhook duplicate detected (sig=${qnSignature.slice(0, 12)}…), skipping reprocess`);
+            logger.warn(
+              `♻️ QuickNode renewal webhook duplicate detected (sig=${qnSignature.slice(0, 12)}…), skipping reprocess`
+            );
             return res.status(200).json({
               success: true,
-              message: 'QuickNode renewal webhook duplicate (signature already seen)',
+              message:
+                'QuickNode renewal webhook duplicate (signature already seen)',
               type: 'quicknode-renewals',
               duplicate: true,
-              results: { eventsReceived }
+              results: { eventsReceived },
             });
           }
           // V2 costs need a real ETH/USD quote for the existing ETH thresholds.
           // Fail before ACK/signature caching so QuickNode can retry a quote outage.
           // Reuse these payments in background enrichment to avoid a second quote.
-          const renewalPayments = await quickNodeRenewalService.prepareRenewalPayments(webhookData);
+          const renewalPayments =
+            await quickNodeRenewalService.prepareRenewalPayments(webhookData);
           if (qnSignature) recordRenewalSignature(qnSignature);
 
           // ACK after payment validation so enrichment doesn't cause timeout retries.
@@ -4513,31 +5174,38 @@ async function startApplication(): Promise<void> {
           // ~30s delivery timeout.
           res.status(200).json({
             success: true,
-            message: 'QuickNode renewal webhook accepted for background processing',
+            message:
+              'QuickNode renewal webhook accepted for background processing',
             type: 'quicknode-renewals',
-            results: { eventsReceived }
+            results: { eventsReceived },
           });
 
           // Fire-and-forget: process in the background. Errors are logged; never
           // re-thrown (the response has already been sent).
-          quickNodeRenewalService.processRenewals(webhookData, renewalPayments)
-            .then(stats => {
-              logger.info('✅ QuickNode renewal processing complete (background)', stats);
+          quickNodeRenewalService
+            .processRenewals(webhookData, renewalPayments)
+            .then((stats) => {
+              logger.info(
+                '✅ QuickNode renewal processing complete (background)',
+                stats
+              );
             })
-            .catch(processingError => {
+            .catch((processingError) => {
               logger.error(
                 '❌ QuickNode renewal background processing failed:',
                 processingError?.message || processingError
               );
             });
-
         } catch (error: any) {
-          logger.error('❌ Error processing QuickNode renewal webhook:', error.message);
+          logger.error(
+            '❌ Error processing QuickNode renewal webhook:',
+            error.message
+          );
           if (!res.headersSent) {
             res.status(500).json({
               success: false,
               error: 'Webhook processing failed',
-              message: error.message
+              message: error.message,
             });
           }
         }
@@ -4549,7 +5217,7 @@ async function startApplication(): Promise<void> {
           res.status(500).json({
             success: false,
             error: 'Request error',
-            message: err.message
+            message: err.message,
           });
         }
       });
@@ -4565,13 +5233,13 @@ async function startApplication(): Promise<void> {
           health: '/health',
           testAlchemy: '/api/test-alchemy',
           stats: '/api/stats',
-          unpostedSales: '/api/unposted-sales?limit=10'
+          unpostedSales: '/api/unposted-sales?limit=10',
         },
         webhooks: {
           salesv2: '/webhook/salesv2',
           quicknodeRegistrations: '/webhook/quicknode-registrations',
-          quicknodeRenewals: '/webhook/quicknode-renewals'
-        }
+          quicknodeRenewals: '/webhook/quicknode-renewals',
+        },
       });
     });
 
@@ -4580,7 +5248,7 @@ async function startApplication(): Promise<void> {
       logger.info(`Server running on port ${config.port}`);
       logger.info(`Environment: ${config.nodeEnv}`);
       logger.info(`Monitoring contracts: ${config.contracts.join(', ')}`);
-      
+
       // Start database event service for real-time processing
       try {
         await databaseEventService.start();
@@ -4593,16 +5261,16 @@ async function startApplication(): Promise<void> {
     // Graceful shutdown handling
     const shutdown = async (): Promise<void> => {
       logger.info('Shutting down gracefully...');
-      
+
       // Stop database event service first
       await databaseEventService.stop();
-      
+
       // Gracefully stop scheduler without persisting state (allows resume after restart)
       await schedulerService.gracefulShutdown();
-      
+
       // Stop world time service
       worldTimeService.stop();
-      
+
       server.close(() => {
         logger.info('HTTP server closed');
       });
@@ -4613,7 +5281,6 @@ async function startApplication(): Promise<void> {
 
     process.on('SIGTERM', shutdown);
     process.on('SIGINT', shutdown);
-
   } catch (error) {
     logger.error('Failed to start application:', error);
     process.exit(1);

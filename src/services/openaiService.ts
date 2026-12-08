@@ -39,8 +39,8 @@ interface ModelConfig {
  * through OpenRouter so we can compare output models independently.
  */
 export class OpenAIService {
-  private client: OpenAI;
-  private searchClient: OpenAI;
+  private generationClient?: OpenAI;
+  private researchClient?: OpenAI;
   private readonly temperature = 0.7; // Balance creativity and consistency
   private readonly maxRetries = 2; // Retry up to 2 times (3 total attempts)
   private readonly baseRetryDelay = 1000; // 1 second base delay
@@ -97,39 +97,27 @@ export class OpenAIService {
    */
   private static readonly WEEKLY_API_TIMEOUT_MS = 30 * 60 * 1000;
 
-  constructor() {
-    const openRouterApiKey = process.env.OPENROUTER_API_KEY;
-    const openaiApiKey = process.env.OPENAI_API_KEY;
-    const baseURL = process.env.OPENROUTER_BASE_URL || OpenAIService.OPENROUTER_BASE_URL;
-    
-    if (!openRouterApiKey) {
-      throw new Error('OPENROUTER_API_KEY environment variable is required for final-output generation');
-    }
-
-    if (!openaiApiKey) {
-      throw new Error('OPENAI_API_KEY environment variable is required for name research web search');
-    }
-
-    this.client = new OpenAI({
-      apiKey: openRouterApiKey,
-      baseURL,
+  private get client(): OpenAI {
+    if (this.generationClient) return this.generationClient;
+    const apiKey = process.env.OPENROUTER_API_KEY;
+    if (!apiKey) throw new Error('OPENROUTER_API_KEY is required for final-output generation');
+    this.generationClient = new OpenAI({
+      apiKey,
+      baseURL: process.env.OPENROUTER_BASE_URL || OpenAIService.OPENROUTER_BASE_URL,
       defaultHeaders: {
         'HTTP-Referer': process.env.OPENROUTER_HTTP_REFERER || 'https://grails.app',
         'X-OpenRouter-Title': process.env.OPENROUTER_TITLE || 'ENS Market Bot',
       },
     });
+    return this.generationClient;
+  }
 
-    this.searchClient = new OpenAI({
-      apiKey: openaiApiKey,
-    });
-
-    logger.info('🤖 OpenAI-compatible LLM service initialized');
-    logger.info(`   Search API base URL: OpenAI default`);
-    logger.info(`   Search model: ${this.models.search.name} (OpenAI native web search, ${OpenAIService.SEARCH_REASONING_EFFORT} reasoning)`);
-    logger.info(`   Generation API base URL: ${baseURL}`);
-    logger.info(`   Generation model: ${this.models.base.name} (max ${this.models.base.maxInputTokens.toLocaleString()} tokens)`);
-    logger.info(`   Fallback model: ${this.models.thinking.name} (max ${this.models.thinking.maxInputTokens.toLocaleString()} tokens)`);
-    logger.info(`   Weekly summary model: ${this.models.weekly.name} (max ${this.models.weekly.maxInputTokens.toLocaleString()} tokens, ${OpenAIService.WEEKLY_REASONING_EFFORT} reasoning)`);
+  private get searchClient(): OpenAI {
+    if (this.researchClient) return this.researchClient;
+    const apiKey = process.env.OPENAI_API_KEY;
+    if (!apiKey) throw new Error('OPENAI_API_KEY is required for name research web search');
+    this.researchClient = new OpenAI({ apiKey });
+    return this.researchClient;
   }
 
   /**

@@ -50,7 +50,7 @@ export class QuickNodeRegistrationService {
   /**
    * Process QuickNode registration webhook data
    */
-  async processRegistrations(data: QuickNodeRegistrationData): Promise<void> {
+  async processRegistrations(data: QuickNodeRegistrationData, source: 'grails' | 'quicknode' = 'quicknode'): Promise<void> {
     logger.info('🚀 Processing QuickNode registration data...');
     
     try {
@@ -62,7 +62,7 @@ export class QuickNodeRegistrationService {
       logger.info(`📝 Processing ${data.nameRegistered.length} nameRegistered events`);
       
       for (const event of data.nameRegistered) {
-        await this.processNameRegisteredEvent(event);
+        await this.processNameRegisteredEvent(event, source);
       }
       
     } catch (error: any) {
@@ -74,7 +74,7 @@ export class QuickNodeRegistrationService {
   /**
    * Process a parsed nameRegistered event from QuickNode
    */
-  private async processNameRegisteredEvent(event: QuickNodeRegistrationEvent): Promise<void> {
+  private async processNameRegisteredEvent(event: QuickNodeRegistrationEvent, source: string): Promise<void> {
     try {
       logger.info(`📝 Processing registration: ${event.name}.eth from contract ${event.contract}`);
       logger.debug('Full event data:', JSON.stringify(event, null, 2));
@@ -142,7 +142,7 @@ export class QuickNodeRegistrationService {
       });
 
       // Store in database with source tracking and duplicate detection
-      const registrationId = await this.databaseService.insertRegistrationWithSourceTracking(registrationData, 'quicknode');
+      await this.databaseService.insertRegistrationWithSourceTracking(registrationData, source);
       // Success logging is handled by insertRegistrationWithSourceTracking
       
     } catch (error: any) {

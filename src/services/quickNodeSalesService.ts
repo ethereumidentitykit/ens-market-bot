@@ -379,7 +379,7 @@ export class QuickNodeSalesService {
       
     } catch (error: any) {
       logger.error(`Error extracting sale data from order ${order.orderHash}:`, error.message);
-      return null;
+      throw error;
     }
   }
 
