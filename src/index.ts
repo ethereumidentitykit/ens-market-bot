@@ -4859,7 +4859,18 @@ async function startApplication(): Promise<void> {
       });
     });
 
-    // QuickNode Registration Webhook - registrations (manual body capture for no content-type)
+    // QuickNode Registration Webhook — handles NameRegistered events (one delivery per block).
+    //
+    // ACK-FIRST PATTERN (same as renewals below): respond 200 once the payload is verified,
+    // parsed and its payments valued, then enrich and store in the background. Enrichment is
+    // sequential and OpenSea-rate-limited (1+ s per name), so a bulk-registration block takes
+    // minutes. Synchronous processing of a 55-name block (26344128) outlasted QuickNode's
+    // delivery timeout on every retry, and QuickNode disabled the stream.
+    //
+    // Background jobs run one at a time in delivery order, so a backfill burst cannot pile up
+    // concurrent enrichment against OpenSea's rate limit, and rows are stored in chain order.
+    let registrationQueue: Promise<void> = Promise.resolve();
+
     app.post('/webhook/quicknode-registrations', (req, res) => {
       // Capture raw body manually since QuickNode doesn't send Content-Type
       let rawBody = Buffer.alloc(0);
@@ -4959,43 +4970,88 @@ async function startApplication(): Promise<void> {
             });
           }
 
-          if (grails && !Array.isArray(webhookData?.nameRegistered)) {
-            return res.status(400).json({ success: false, error: 'Expected nameRegistered array' });
+          if (!Array.isArray(webhookData?.nameRegistered)) {
+            if (grails) return res.status(400).json({ success: false, error: 'Expected nameRegistered array' });
+            logger.warn('No nameRegistered array found in registration webhook');
+            return res.status(200).json({
+              success: true,
+              message: 'Webhook received but no nameRegistered data to process',
+              type: 'no_registrations',
+            });
           }
+          const eventsReceived = webhookData.nameRegistered.length;
 
-          try {
-            await quickNodeRegistrationService.processRegistrations(
-              webhookData, grails ? 'grails' : 'quicknode'
+          // V2 costs need a real ETH/USD quote. Fail before the ACK so QuickNode retries a
+          // quote outage. Events with deterministic payment errors are logged and dropped here
+          // instead, since retrying the same block could never fix them.
+          const payments =
+            await quickNodeRegistrationService.prepareRegistrationPayments(
+              webhookData
             );
-            logger.info('✅ QuickNode registration processing complete');
-          } catch (processingError: any) {
-            logger.error(
-              '❌ QuickNode registration processing failed:',
-              processingError.message
-            );
-            return res.status(500).json({
-              success: false,
-              error: 'Registration processing failed',
-              details: processingError.message,
+
+          // Grails persists each transaction and retries it until the bot commits.
+          // Any failed event, including a payment dropped above, answers 503.
+          if (grails) {
+            const results = await quickNodeRegistrationService.processRegistrations(webhookData, payments, 'grails');
+            const success = results.errors === 0;
+            return res.status(success ? 200 : 503).json({
+              success,
+              type: 'quicknode-registrations',
+              results: { eventsReceived, ...results },
             });
           }
 
           res.status(200).json({
             success: true,
+            message:
+              'QuickNode registration webhook accepted for background processing',
             type: 'quicknode-registrations',
-            results: grails
-              ? { eventsReceived: webhookData.nameRegistered.length, errors: 0 }
-              : { logsReceived: webhookData.logs?.length ?? 0, processed: 0, skipped: 0, errors: 0 },
+            results: { eventsReceived },
           });
+
+          // Errors are logged, never re-thrown: the response has already been sent, and a
+          // rejected link would stop every later delivery in the queue.
+          registrationQueue = registrationQueue
+            .then(() =>
+              quickNodeRegistrationService.processRegistrations(
+                webhookData,
+                payments
+              )
+            )
+            .then(
+              (stats) =>
+                logger.info(
+                  '✅ QuickNode registration processing complete (background)',
+                  stats
+                ),
+              (processingError) =>
+                logger.error(
+                  '❌ QuickNode registration background processing failed:',
+                  processingError?.message || processingError
+                )
+            );
         } catch (error: any) {
           logger.error(
             '❌ Error processing QuickNode registration webhook:',
             error.message
           );
+          if (!res.headersSent) {
+            res.status(500).json({
+              success: false,
+              error: 'Webhook processing failed',
+              message: error.message,
+            });
+          }
+        }
+      });
+
+      req.on('error', (err) => {
+        logger.error('❌ QuickNode registration webhook request error:', err);
+        if (!res.headersSent) {
           res.status(500).json({
             success: false,
-            error: 'Webhook processing failed',
-            message: error.message,
+            error: 'Request error',
+            message: err.message,
           });
         }
       });

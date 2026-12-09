@@ -1,6 +1,7 @@
 import { Pool } from 'pg';
 import { config } from '../utils/config';
 import { logger } from '../utils/logger';
+import { ENS_REGISTRATION_RELAYERS } from '../config/ensContracts';
 import {
   ProcessedSale,
   IDatabaseService,
@@ -233,8 +234,8 @@ export class DatabaseService implements IDatabaseService {
           transaction_hash VARCHAR(66) NOT NULL,
           contract_address VARCHAR(42) NOT NULL,
           token_id VARCHAR(255) NOT NULL UNIQUE,
-          ens_name VARCHAR(255) NOT NULL,
-          full_name VARCHAR(255) NOT NULL,
+          ens_name TEXT NOT NULL,
+          full_name TEXT NOT NULL,
           owner_address VARCHAR(42) NOT NULL,
           executor_address VARCHAR(42),
           cost_wei VARCHAR(100) NOT NULL,
@@ -279,8 +280,8 @@ export class DatabaseService implements IDatabaseService {
           log_index INTEGER NOT NULL,
           contract_address VARCHAR(42) NOT NULL,
           token_id VARCHAR(255) NOT NULL,
-          ens_name VARCHAR(255) NOT NULL,
-          full_name VARCHAR(255) NOT NULL,
+          ens_name TEXT NOT NULL,
+          full_name TEXT NOT NULL,
           owner_address VARCHAR(42),
           renewer_address VARCHAR(42) NOT NULL,
           cost_wei VARCHAR(100) NOT NULL,
@@ -774,6 +775,35 @@ export class DatabaseService implements IDatabaseService {
         sql: `
           DELETE FROM system_state WHERE key = 'api_toggle_magic_eden';
           DELETE FROM system_state WHERE key = 'last_processed_bid_timestamp';
+        `,
+      },
+      {
+        // A label can be 255 characters, so full_name (label + '.eth') can be 259.
+        // VARCHAR -> TEXT is binary-compatible: no table rewrite.
+        key: 'migration_ens_name_text_v1',
+        description: 'Allow maximum-length ENS names in registrations and renewals',
+        sql: `
+          ALTER TABLE ens_registrations
+            ALTER COLUMN ens_name TYPE TEXT,
+            ALTER COLUMN full_name TYPE TEXT;
+          ALTER TABLE ens_renewals
+            ALTER COLUMN ens_name TYPE TEXT,
+            ALTER COLUMN full_name TYPE TEXT;
+        `,
+      },
+      {
+        // Rows stored before relayer detection credit the relayer as minter (tweets,
+        // AI replies, weekly leaderboards all use COALESCE(executor, owner)). Clearing
+        // it makes the owner the minter, matching new ingestion. updated_at is left
+        // alone so weekly summary windows don't change. A relayer added later needs a new key.
+        key: 'migration_registration_relayer_minter_v1',
+        description: 'Credit owners instead of relayers as minters of relayed registrations',
+        sql: `
+          UPDATE ens_registrations SET executor_address = NULL
+          WHERE LOWER(executor_address) IN (${[...ENS_REGISTRATION_RELAYERS].map((address) => {
+            if (!/^0x[0-9a-f]{40}$/.test(address)) throw new Error(`Invalid relayer address: ${address}`);
+            return `'${address}'`;
+          }).join(', ')});
         `,
       },
     ];
