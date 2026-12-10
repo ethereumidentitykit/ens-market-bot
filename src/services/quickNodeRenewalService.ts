@@ -92,7 +92,11 @@ export class QuickNodeRenewalService {
    * Top-level entry point — called by the /webhook/quicknode-renewals handler.
    * Groups events by tx_hash, enriches each tx in parallel, batched-inserts per tx.
    */
-  async processRenewals(data: QuickNodeRenewalData, payments?: Map<QuickNodeRenewalEvent, ENSPayment>): Promise<{
+  async processRenewals(
+    data: QuickNodeRenewalData,
+    payments?: Map<QuickNodeRenewalEvent, ENSPayment>,
+    { requireCompleteTx = false } = {}
+  ): Promise<{
     txsProcessed: number;
     rowsInserted: number;
     rowsSkipped: number;
@@ -133,7 +137,7 @@ export class QuickNodeRenewalService {
     // Process each tx independently, in parallel. A failure on one tx doesn't block others.
     const txResults = await Promise.allSettled(
       Array.from(eventsByTx.entries()).map(([txHash, events]) =>
-        this.processSingleTx(txHash, events, payments)
+        this.processSingleTx(txHash, events, payments, requireCompleteTx)
       )
     );
 
@@ -169,7 +173,8 @@ export class QuickNodeRenewalService {
   private async processSingleTx(
     txHash: string,
     events: QuickNodeRenewalEvent[],
-    preparedPayments?: Map<QuickNodeRenewalEvent, ENSPayment>
+    preparedPayments: Map<QuickNodeRenewalEvent, ENSPayment> | undefined,
+    requireCompleteTx: boolean
   ): Promise<{ inserted: number; skipped: number }> {
     logger.info(`📝 Tx ${txHash.slice(0, 10)}…: enriching ${events.length} renewal event(s) (concurrency: ${QuickNodeRenewalService.ENRICHMENT_CONCURRENCY})`);
 
@@ -203,6 +208,7 @@ export class QuickNodeRenewalService {
     }
 
     if (enrichFailures > 0) {
+      if (requireCompleteTx) throw new Error(`Incomplete renewal transaction ${txHash}: ${enrichFailures} row(s) failed enrichment`);
       logger.warn(`⚠️ ${enrichFailures} renewal event(s) skipped due to enrichment failure in tx ${txHash.slice(0, 10)}…`);
     }
 

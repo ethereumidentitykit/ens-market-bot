@@ -1,5 +1,28 @@
 // Dashboard JavaScript using Alpine.js
 function dashboard() {
+    // Keep extension objects outside Alpine's reactive state. Wallet methods must
+    // run on the original provider, including when a signature is retried.
+    const announcedWallets = new Map();
+    const legacyIds = new WeakMap();
+    let nextLegacyId = 0;
+    let connectedProvider;
+    let onAnnounce;
+    let refreshWalletOptions;
+
+    function listWallets() {
+        const wallets = Array.from(announcedWallets.values());
+        const injected = window.ethereum;
+        const legacy = Array.isArray(injected?.providers) ? injected.providers : (wallets.length ? [] : [injected]);
+        for (const [index, provider] of legacy.entries()) {
+            if (typeof provider?.request !== 'function' || wallets.some(wallet => wallet.provider === provider)) continue;
+            const name = provider.isCoinbaseWallet ? 'Coinbase Wallet' : provider.isRabby ? 'Rabby' :
+                provider.isMetaMask ? 'MetaMask' : (legacy.length > 1 ? `Browser wallet ${index + 1}` : 'Wallet');
+            if (!legacyIds.has(provider)) legacyIds.set(provider, `legacy:${++nextLegacyId}`);
+            wallets.push({ id: legacyIds.get(provider), name, provider });
+        }
+        return wallets;
+    }
+
     // Helper function to ensure credentials are always included
     async function fetchWithCredentials(url, options = {}) {
         // Support custom timeout (default: none, for long-running operations)
@@ -36,8 +59,9 @@ function dashboard() {
         connectedAddress: null,
         connecting: false,
         signing: false,
-        checking: false,
+        checking: true,
         authError: '',
+        walletOptions: [],
         
         // View State
         currentView: 'classic', // 'classic' or 'database'
@@ -192,6 +216,21 @@ function dashboard() {
         selectedSale: null,
         selectedRegistration: null,
         selectedBid: null,
+
+        get activeDatabaseView() {
+            return {
+                sales: this.databaseView,
+                registrations: this.registrationsView,
+                bids: this.bidsView,
+                renewals: this.renewalsView
+            }[this.databaseSubView];
+        },
+
+        openDatabase(view = this.databaseSubView) {
+            this.currentView = 'database';
+            this.databaseSubView = view;
+            return this.activeDatabaseView.loadPage(1);
+        },
 
         // Database viewer state
         databaseView: {
@@ -576,6 +615,20 @@ function dashboard() {
 
         // Initialize
         async init() {
+            refreshWalletOptions = () => {
+                this.walletOptions = listWallets().map(({ id, name }) => ({ id, name }));
+            };
+            onAnnounce = ({ detail }) => {
+                const { info, provider } = detail || {};
+                if (!info || typeof info.uuid !== 'string' || typeof info.name !== 'string' ||
+                    !info.name.trim() || typeof provider?.request !== 'function' || announcedWallets.has(info.uuid)) return;
+                announcedWallets.set(info.uuid, { id: `eip6963:${info.uuid}`, name: info.name, provider });
+                refreshWalletOptions();
+            };
+            window.addEventListener('eip6963:announceProvider', onAnnounce);
+            window.addEventListener('ethereum#initialized', refreshWalletOptions);
+            window.dispatchEvent(new Event('eip6963:requestProvider'));
+            refreshWalletOptions();
             // Check authentication status first
             await this.checkAuthStatus();
             
@@ -585,21 +638,26 @@ function dashboard() {
             }
         },
 
+        destroy() {
+            window.removeEventListener('eip6963:announceProvider', onAnnounce);
+            window.removeEventListener('ethereum#initialized', refreshWalletOptions);
+        },
+
         async checkAuthStatus() {
             this.checking = true;
             try {
                 const response = await this.fetch('/api/siwe/me');
+                if (!response.ok) throw new Error(`Session check failed (HTTP ${response.status})`);
                 const result = await response.json();
                 
                 if (result.authenticated) {
                     this.isAuthenticated = true;
-                    // Ensure the stored address is checksummed
-                    this.connectedAddress = this.checksumAddress(result.address);
+                    this.connectedAddress = result.address;
                     this.walletConnected = true;
                 }
             } catch (error) {
                 console.error('Auth status check failed:', error);
-                // Not authenticated, show login screen
+                this.authError = 'Could not check your session. You can try signing in again.';
             } finally {
                 this.checking = false;
             }
@@ -621,9 +679,6 @@ function dashboard() {
             await this.loadAIRepliesStatus();
             await this.loadWeeklySummary();
             await this.refreshPostedTransactions();
-            await this.databaseView.loadPage(1);
-            await this.registrationsView.loadPage(1);
-            await this.bidsView.loadPage(1);
             
             // Initialize NoUISliders after data is loaded
             this.initializeSliders();
@@ -1910,42 +1965,43 @@ function dashboard() {
 
         // SIWE Authentication Methods
 
-        // Helper function for checksumming addresses (fallback if ethers not available)
-        checksumAddress(address) {
-            if (typeof ethers !== 'undefined') {
-                return ethers.utils.getAddress(address);
-            }
-            // Simple fallback - just ensure it starts with 0x and is 42 chars
-            if (address && address.length === 42 && address.startsWith('0x')) {
-                return address;
-            }
-            throw new Error('Invalid address format');
-        },
-
-        async connectWallet() {
-            if (!window.ethereum) {
-                this.authError = 'Please install MetaMask or another Web3 wallet to continue';
+        async connectWallet(walletId) {
+            if (this.connecting || this.signing || this.checking) return;
+            this.authError = '';
+            if (!walletId) window.dispatchEvent(new Event('eip6963:requestProvider'));
+            const wallets = listWallets();
+            const wallet = walletId ? wallets.find(item => item.id === walletId) :
+                (wallets.length === 1 ? wallets[0] : undefined);
+            if (!wallet) {
+                refreshWalletOptions();
+                if (!wallets.length) this.authError = 'No wallet is available on this page. Open it in the browser profile with MetaMask installed and allow the extension access to this site.';
+                else if (walletId) this.authError = 'That wallet is no longer available. Choose an available wallet.';
                 return;
             }
 
             this.connecting = true;
-            this.authError = '';
 
             try {
                 // Request account access
-                const accounts = await window.ethereum.request({
+                const accounts = await wallet.provider.request({
                     method: 'eth_requestAccounts'
                 });
 
                 if (accounts.length > 0) {
-                    // Store checksummed address immediately
-                    this.connectedAddress = this.checksumAddress(accounts[0]);
+                    connectedProvider = wallet.provider;
+                    this.connectedAddress = accounts[0];
                     this.walletConnected = true;
+                    await this.signIn();
                 } else {
                     this.authError = 'No wallet accounts found';
                 }
             } catch (error) {
-                this.authError = 'Failed to connect wallet: ' + (error.message || 'Unknown error');
+                if (error.code === -32002) this.authError = `Open ${wallet.name} to finish the pending connection request.`;
+                else if (error.code === 4001) this.authError = `Connection to ${wallet.name} was cancelled.`;
+                else if (error.code === 4900 || error.message === 'Not connected') {
+                    this.authError = `${wallet.name} reported a disconnected provider. Check the extension's site access for ${window.location.host}, then reload this tab.`;
+                }
+                else this.authError = `${wallet.name} could not connect: ${error.message || 'Unknown error'}`;
                 console.error('Wallet connection failed:', error);
             } finally {
                 this.connecting = false;
@@ -1953,24 +2009,22 @@ function dashboard() {
         },
 
         async signIn() {
+            if (this.signing || this.isAuthenticated || !this.connectedAddress) return;
             this.signing = true;
             this.authError = '';
 
             try {
-                // Step 1: Get nonce from backend
-                const nonceResponse = await fetch('/api/siwe/nonce', {
-                    credentials: 'include' // CRITICAL for cookies to work with CORS
-                });
+                const chainId = Number(await connectedProvider.request({ method: 'eth_chainId' }));
+                if (!Number.isSafeInteger(chainId) || chainId < 1) throw new Error('Wallet returned an invalid chain ID');
+                const params = new URLSearchParams({ address: this.connectedAddress });
+                const nonceResponse = await this.fetch(`/api/siwe/nonce?${params}`);
                 if (!nonceResponse.ok) {
                     throw new Error('Failed to get nonce from server');
                 }
-                const { nonce } = await nonceResponse.json();
-
-                // Step 2: Ensure address is properly checksummed (EIP-55)
-                const checksumAddress = this.checksumAddress(this.connectedAddress);
+                const { nonce, address: checksumAddress } = await nonceResponse.json();
 
                 // Step 3: Create SIWE message with strict EIP-4361 format
-                const domain = window.location.hostname;
+                const domain = window.location.host;
                 const issuedAt = new Date().toISOString();
                 
                 const message = `${domain} wants you to sign in with your Ethereum account:
@@ -1980,7 +2034,7 @@ Sign in
 
 URI: ${window.location.origin}
 Version: 1
-Chain ID: 1
+Chain ID: ${chainId}
 Nonce: ${nonce}
 Issued At: ${issuedAt}`;
 
@@ -1991,7 +2045,7 @@ Issued At: ${issuedAt}`;
                 const msg = `0x${hex}`;
 
                 // Step 4: Sign the message
-                const signature = await window.ethereum.request({
+                const signature = await connectedProvider.request({
                     method: 'personal_sign',
                     params: [msg, checksumAddress]
                 });

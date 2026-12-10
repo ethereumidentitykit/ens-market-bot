@@ -88,7 +88,8 @@ export class QuickNodeRegistrationService {
    */
   async processRegistrations(
     data: QuickNodeRegistrationData,
-    payments?: Map<QuickNodeRegistrationEvent, ENSPayment>
+    payments?: Map<QuickNodeRegistrationEvent, ENSPayment>,
+    source: 'grails' | 'quicknode' = 'quicknode'
   ): Promise<{ inserted: number; duplicates: number; errors: number }> {
     const stats = { inserted: 0, duplicates: 0, errors: 0 };
     if (!data.nameRegistered || data.nameRegistered.length === 0) {
@@ -108,7 +109,7 @@ export class QuickNodeRegistrationService {
         continue;
       }
       try {
-        const outcome = await this.processNameRegisteredEvent(event, payment);
+        const outcome = await this.processNameRegisteredEvent(event, payment, source);
         stats[outcome]++;
       } catch (error: any) {
         stats.errors++;
@@ -128,7 +129,8 @@ export class QuickNodeRegistrationService {
    */
   private async processNameRegisteredEvent(
     event: QuickNodeRegistrationEvent,
-    payment: ENSPayment
+    payment: ENSPayment,
+    source: string
   ): Promise<'inserted' | 'duplicates'> {
     logger.info(`📝 Processing registration: ${event.name}.eth from contract ${event.contract}`);
     logger.debug('Full event data:', JSON.stringify(event, null, 2));
@@ -208,7 +210,7 @@ export class QuickNodeRegistrationService {
     });
 
     // Store in database with source tracking and duplicate detection
-    await this.databaseService.insertRegistrationWithSourceTracking(registrationData, 'quicknode');
+    await this.databaseService.insertRegistrationWithSourceTracking(registrationData, source);
     // Success logging is handled by insertRegistrationWithSourceTracking
     return 'inserted';
   }
